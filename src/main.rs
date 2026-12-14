@@ -6,21 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use rune::tok::{self, radius};
+use rune::tok;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextStyle,
-    Tx, Waker, col, el, row, text,
+    Tx, Waker, col, el, oklch, oklcha, row, text,
 };
 use voidzip::archive::{
     ArchiveFormat, ArchiveSummary, create_archive, extract_archive, is_supported_archive,
     open_archive,
 };
 
-const WINDOW_SIZE: (f32, f32) = (1120.0, 760.0);
-const ACCENT_INDEX: usize = 0;
+const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
 
 #[cfg(target_os = "windows")]
-const SANS_FAMILIES: &str = "Segoe UI Variable, Microsoft YaHei UI, Segoe UI";
+const SANS_FAMILIES: &str = "Bahnschrift, Microsoft YaHei UI, Segoe UI";
 #[cfg(target_os = "macos")]
 const SANS_FAMILIES: &str = "SF Pro Text, PingFang SC";
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -491,17 +490,191 @@ fn small_text(value: impl Into<String>, size: f32, weight: f32, color: Color) ->
         .color(color)
 }
 
-fn badge(label: impl Into<String>, color: Color, dark: bool) -> El {
-    let _ = dark;
-    row()
-        .items_center()
-        .justify_center()
-        .h(22.0)
-        .px(8.0)
-        .radius(radius::SM)
-        .fill(color.alpha(0.14))
-        .border(1.0, color.alpha(0.32))
-        .child(small_text(label, 10.5, 700.0, color))
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color,
+    surface: Color,
+    panel: Color,
+    panel_alt: Color,
+    line: Color,
+    line_strong: Color,
+    text: Color,
+    text_soft: Color,
+    text_muted: Color,
+    accent: Color,
+    accent_text: Color,
+    success: Color,
+    danger: Color,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: oklch(0.135, 0.006, 255.0),
+            surface: oklch(0.172, 0.007, 255.0),
+            panel: oklch(0.198, 0.008, 255.0),
+            panel_alt: oklch(0.225, 0.009, 255.0),
+            line: oklcha(1.0, 0.0, 0.0, 0.065),
+            line_strong: oklcha(1.0, 0.0, 0.0, 0.12),
+            text: oklch(0.945, 0.003, 255.0),
+            text_soft: oklch(0.76, 0.006, 255.0),
+            text_muted: oklch(0.57, 0.007, 255.0),
+            accent: oklch(0.76, 0.135, 68.0),
+            accent_text: oklch(0.19, 0.012, 60.0),
+            success: oklch(0.74, 0.105, 150.0),
+            danger: oklch(0.68, 0.15, 26.0),
+        }
+    } else {
+        Palette {
+            bg: oklch(0.952, 0.005, 255.0),
+            surface: oklch(0.985, 0.002, 255.0),
+            panel: oklch(0.968, 0.004, 255.0),
+            panel_alt: oklch(0.935, 0.006, 255.0),
+            line: oklcha(0.2, 0.01, 255.0, 0.12),
+            line_strong: oklcha(0.2, 0.01, 255.0, 0.2),
+            text: oklch(0.22, 0.008, 255.0),
+            text_soft: oklch(0.43, 0.01, 255.0),
+            text_muted: oklch(0.57, 0.009, 255.0),
+            accent: oklch(0.58, 0.14, 62.0),
+            accent_text: Color::WHITE,
+            success: oklch(0.49, 0.11, 150.0),
+            danger: oklch(0.54, 0.16, 26.0),
+        }
+    }
+}
+
+fn display_style(size: f32) -> TextStyle {
+    TextStyle::new(size, 760.0).tracking(-1.1).lh(size * 1.04)
+}
+
+fn heading_style(size: f32) -> TextStyle {
+    TextStyle::new(size, 680.0).tracking(-0.45).lh(size * 1.12)
+}
+
+fn micro_style() -> TextStyle {
+    TextStyle::new(9.2, 680.0).tracking(1.35).mono()
+}
+
+fn mono_style(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).tracking(-0.15).mono()
+}
+
+fn display_text(value: impl Into<String>, size: f32, color: Color) -> El {
+    text(value.into()).font(display_style(size)).color(color)
+}
+
+fn heading_text(value: impl Into<String>, size: f32, color: Color) -> El {
+    text(value.into()).font(heading_style(size)).color(color)
+}
+
+fn micro_text(value: impl Into<String>, color: Color) -> El {
+    text(value.into()).font(micro_style()).color(color)
+}
+
+fn mono_text(value: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
+    text(value.into())
+        .font(mono_style(size, weight))
+        .color(color)
+}
+
+fn divider(dark: bool) -> El {
+    let p = palette(dark);
+    el().w_full().h(1.0).fill(p.line)
+}
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Quiet,
+}
+
+fn action_button<F>(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    dark: bool,
+    disabled: bool,
+    kind: ButtonKind,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut AppState, &mut Tx) + 'static,
+{
+    let key = key.into();
+    let label = label.into();
+    let p = palette(dark);
+    let (fill, text_color, border, hover, press, hover_border, padding) = match kind {
+        ButtonKind::Primary => (
+            if disabled {
+                p.accent.alpha(0.34)
+            } else {
+                p.accent
+            },
+            if disabled {
+                p.text_muted
+            } else {
+                p.accent_text
+            },
+            p.accent.alpha(0.6),
+            Color::WHITE.alpha(0.12),
+            Color::BLACK.alpha(0.12),
+            p.accent,
+            15.0,
+        ),
+        ButtonKind::Secondary => (
+            Color::TRANSPARENT,
+            if disabled { p.text_muted } else { p.text },
+            p.line_strong,
+            p.text.alpha(0.045),
+            p.text.alpha(0.08),
+            p.accent.alpha(0.46),
+            14.0,
+        ),
+        ButtonKind::Quiet => (
+            Color::TRANSPARENT,
+            if disabled { p.text_muted } else { p.text_soft },
+            Color::TRANSPARENT,
+            p.text.alpha(0.04),
+            p.text.alpha(0.075),
+            Color::TRANSPARENT,
+            8.0,
+        ),
+    };
+
+    el().key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .h(36.0)
+        .px(padding)
+        .radius(8.0)
+        .fill(fill)
+        .hover(hover)
+        .press(press)
+        .border(
+            if matches!(kind, ButtonKind::Primary) || matches!(kind, ButtonKind::Secondary) {
+                1.0
+            } else {
+                0.0
+            },
+            border,
+        )
+        .hover_border(hover_border)
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.62))
+        .motion(tok::motion::SNAPPY)
+        .press_offset(0.0, 1.0)
+        .disabled(disabled)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 640.0).tracking(0.05))
+                .color(text_color),
+        )
+        .on_press(on_press)
 }
 
 fn primary_button<F>(
@@ -514,32 +687,7 @@ fn primary_button<F>(
 where
     F: Fn(&mut AppState, &mut Tx) + 'static,
 {
-    let key = key.into();
-    let label = label.into();
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .cursor(if disabled {
-            Cursor::Default
-        } else {
-            Cursor::Pointer
-        })
-        .px(14.0)
-        .h(34.0)
-        .radius(radius::MD)
-        .fill(if disabled { accent.alpha(0.38) } else { accent })
-        .hover(accent.alpha(0.88))
-        .press(accent.alpha(0.76))
-        .border(1.0, accent.alpha(0.5))
-        .disabled(disabled)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.0, 650.0))
-                .color(Color::WHITE),
-        )
-        .on_press(on_press)
+    action_button(key, label, dark, disabled, ButtonKind::Primary, on_press)
 }
 
 fn secondary_button<F>(
@@ -552,204 +700,122 @@ fn secondary_button<F>(
 where
     F: Fn(&mut AppState, &mut Tx) + 'static,
 {
-    let key = key.into();
-    let label = label.into();
-    let t = tok::theme(dark);
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .cursor(if disabled {
-            Cursor::Default
-        } else {
-            Cursor::Pointer
-        })
-        .px(13.0)
-        .h(34.0)
-        .radius(radius::MD)
-        .fill(t.card)
-        .hover(t.hover)
-        .press(t.press)
-        .border(1.0, t.card_border)
-        .disabled(disabled)
-        .child(text(label).font(TextStyle::new(12.0, 550.0)).color(t.text))
-        .on_press(on_press)
+    action_button(key, label, dark, disabled, ButtonKind::Secondary, on_press)
+}
+
+fn quiet_button<F>(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    dark: bool,
+    disabled: bool,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut AppState, &mut Tx) + 'static,
+{
+    action_button(key, label, dark, disabled, ButtonKind::Quiet, on_press)
+}
+
+fn badge(label: impl Into<String>, color: Color, _dark: bool) -> El {
+    row()
+        .items_center()
+        .justify_center()
+        .h(20.0)
+        .px(7.0)
+        .radius(3.0)
+        .fill(color.alpha(0.11))
+        .border(1.0, color.alpha(0.26))
+        .child(micro_text(label, color))
 }
 
 fn logo(dark: bool) -> El {
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    el().size(36.0, 36.0)
-        .radius(11.0)
-        .linear_gradient(135.0, [(0.0, accent), (1.0, accent.alpha(0.62))])
+    let p = palette(dark);
+    el().size(40.0, 40.0)
+        .corners([12.0, 3.0, 12.0, 3.0])
+        .fill(p.accent)
         .center()
-        .child(
-            text("VZ")
-                .font(TextStyle::new(13.0, 800.0))
-                .color(Color::WHITE),
-        )
+        .child(mono_text("VZ", 14.0, 800.0, p.accent_text))
 }
 
-fn nav_item(
+fn nav_tab(
     state: &AppState,
     dark: bool,
     key: &'static str,
     label: &'static str,
-    subtitle: &'static str,
     target: Screen,
 ) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
+    let p = palette(dark);
     let active = state.screen == target;
     col()
         .key(key)
-        .w_full()
-        .padding(10.0)
-        .gap(2.0)
-        .radius(radius::MD)
-        .fill(if active {
-            accent.alpha(0.14)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(t.hover)
-        .press(t.press)
-        .border(
-            1.0,
-            if active {
-                accent.alpha(0.24)
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .cursor(Cursor::Pointer)
-        .focusable(true)
         .role("button")
         .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .gap(6.0)
+        .px(8.0)
+        .pt(8.0)
+        .fill(Color::TRANSPARENT)
+        .hover(p.text.alpha(0.035))
+        .press(p.text.alpha(0.07))
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
+        .motion(tok::motion::SNAPPY)
+        .press_offset(0.0, 1.0)
         .child(small_text(
             label,
-            12.5,
-            600.0,
-            if active { accent } else { t.text },
+            12.0,
+            if active { 650.0 } else { 500.0 },
+            if active { p.text } else { p.text_muted },
         ))
-        .child(small_text(subtitle, 10.5, 400.0, t.text_secondary))
+        .child(
+            el().w(34.0)
+                .h(2.0)
+                .fill(if active { p.accent } else { Color::TRANSPARENT }),
+        )
         .on_press(move |state: &mut AppState, _tx: &mut Tx| state.screen = target)
 }
 
-fn sidebar(state: &AppState, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    col()
-        .w(212.0)
-        .h_full()
-        .padding(14.0)
-        .gap(8.0)
-        .radius(14.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .px(2.0)
-                .pb(8.0)
-                .child(small_text("工作区", 10.5, 700.0, t.text_secondary))
-                .child(el().grow(1.0))
-                .child(badge("LOCAL", accent, dark)),
-        )
-        .child(nav_item(
-            state,
-            dark,
-            "nav-browse",
-            "浏览压缩包",
-            "查看并解压归档",
-            Screen::Browse,
-        ))
-        .child(nav_item(
-            state,
-            dark,
-            "nav-create",
-            "新建压缩包",
-            "创建 ZIP 或 7Z",
-            Screen::Create,
-        ))
-        .child(el().w_full().h(1.0).my(7.0).fill(t.separator))
-        .child(small_text("格式支持", 10.5, 700.0, t.text_secondary))
-        .child(support_row("ZIP", "读写", true, dark))
-        .child(support_row("7Z", "读写", true, dark))
-        .child(support_row("RAR", "只读", true, dark))
-        .child(support_row("VZ", "规划中", false, dark))
-        .child(el().grow(1.0))
-        .child(
-            col()
-                .gap(4.0)
-                .padding(10.0)
-                .radius(radius::MD)
-                .fill(t.bg.alpha(0.42))
-                .border(1.0, t.separator)
-                .child(small_text("完全本地处理", 11.0, 650.0, t.text))
-                .child(small_text(
-                    "文件不会上传到任何服务器",
-                    10.0,
-                    400.0,
-                    t.text_secondary,
-                )),
-        )
-}
-fn support_row(name: &'static str, access: &'static str, available: bool, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .padding(7.0)
-        .radius(radius::SM)
-        .child(small_text(
-            name,
-            11.5,
-            700.0,
-            if available { t.text } else { t.text_secondary },
-        ))
-        .child(el().grow(1.0))
-        .child(if available {
-            small_text(access, 10.0, 500.0, accent)
-        } else {
-            small_text(access, 10.0, 500.0, t.text_secondary)
-        })
-}
 fn top_bar(state: &AppState, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let p = palette(dark);
     row()
         .w_full()
-        .h(56.0)
+        .h(62.0)
         .items_center()
-        .gap(10.0)
+        .gap(12.0)
+        .px(2.0)
         .child(logo(dark))
         .child(
             col()
-                .gap(0.0)
+                .gap(1.0)
                 .child(
-                    text("VoidZip")
-                        .font(TextStyle::new(17.0, 750.0))
-                        .color(t.text),
+                    row()
+                        .gap(0.0)
+                        .child(
+                            text("VOID")
+                                .font(TextStyle::new(16.0, 780.0).tracking(1.55))
+                                .color(p.text),
+                        )
+                        .child(
+                            text("ZIP")
+                                .font(TextStyle::new(16.0, 780.0).tracking(1.55))
+                                .color(p.accent),
+                        ),
                 )
-                .child(small_text(
-                    "原生 Rust 压缩工作台",
-                    10.5,
-                    400.0,
-                    t.text_secondary,
-                )),
+                .child(micro_text("ARCHIVE UTILITY", p.text_muted)),
         )
+        .child(el().w(1.0).h(25.0).fill(p.line_strong))
+        .child(nav_tab(state, dark, "nav-archive", "归档", Screen::Browse))
+        .child(nav_tab(state, dark, "nav-build", "打包", Screen::Create))
         .child(el().grow(1.0))
-        .child(secondary_button(
-            "open-archive",
-            "打开压缩包",
+        .child(quiet_button(
+            "open-archive-top",
+            "打开归档",
             dark,
             state.busy,
             |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
         ))
         .child(primary_button(
-            "new-archive",
+            "new-archive-top",
             "新建压缩包",
             dark,
             state.busy,
@@ -758,173 +824,144 @@ fn top_bar(state: &AppState, dark: bool) -> El {
             },
         ))
 }
-fn empty_browse(dark: bool, drop_active: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
+
+fn meta_block(index: &'static str, title: &'static str, detail: &'static str, dark: bool) -> El {
+    let p = palette(dark);
     col()
-        .w_full()
-        .h_full()
-        .center()
-        .gap(12.0)
-        .padding(28.0)
-        .radius(14.0)
-        .fill(if drop_active {
-            accent.alpha(0.12)
-        } else {
-            t.bg.alpha(0.24)
-        })
-        .border(1.5, if drop_active { accent } else { t.separator })
-        .child(
-            el().size(64.0, 64.0)
-                .radius(18.0)
-                .linear_gradient(145.0, [(0.0, accent.alpha(0.9)), (1.0, accent.alpha(0.45))])
-                .center()
-                .child(
-                    text("ZIP")
-                        .font(TextStyle::new(15.0, 800.0))
-                        .color(Color::WHITE),
-                ),
-        )
-        .child(
-            text("拖入压缩包")
-                .font(TextStyle::new(24.0, 720.0))
-                .color(t.text),
-        )
-        .child(small_text(
-            "支持 ZIP、7Z、RAR，也可以点击下方按钮选择文件",
-            12.0,
-            400.0,
-            t.text_secondary,
-        ))
-        .child(primary_button(
-            "pick-archive-empty",
-            "选择压缩包",
-            dark,
-            false,
-            |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
-        ))
-        .child(small_text(
-            "Ctrl/⌘ + O 打开 · Ctrl/⌘ + N 新建",
-            10.5,
-            400.0,
-            t.text_secondary,
-        ))
-}
-fn stat_card(title: &'static str, value: String, detail: String, accent: bool, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent_color = tok::accent(ACCENT_INDEX, dark);
-    col()
-        .grow(1.0)
         .gap(3.0)
-        .padding(12.0)
-        .radius(radius::MD)
-        .fill(if accent {
-            accent_color.alpha(0.10)
-        } else {
-            t.bg.alpha(0.32)
-        })
-        .border(
-            1.0,
-            if accent {
-                accent_color.alpha(0.25)
-            } else {
-                t.separator
-            },
-        )
-        .child(small_text(title, 10.0, 650.0, t.text_secondary))
-        .child(small_text(
-            value,
-            18.0,
-            720.0,
-            if accent { accent_color } else { t.text },
-        ))
-        .child(small_text(detail, 10.0, 400.0, t.text_secondary))
+        .child(micro_text(index, p.accent))
+        .child(small_text(title, 11.5, 620.0, p.text))
+        .child(small_text(detail, 10.0, 420.0, p.text_muted))
 }
-fn archive_header(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    let path = state
-        .archive_path
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    col()
-        .w_full()
-        .gap(12.0)
+
+fn empty_browse(dark: bool, drop_active: bool) -> El {
+    let p = palette(dark);
+    let left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .justify_center()
+        .gap(18.0)
+        .pr(18.0)
+        .child(micro_text("LOCAL-FIRST ARCHIVE WORKSPACE", p.accent))
+        .child(display_text("文件归档，\n不必绕路。", 46.0, p.text))
+        .child(
+            text("打开 ZIP、7Z 或 RAR 查看内容，或者选择文件直接打包。所有操作都在本机完成。")
+                .font(TextStyle::new(13.0, 430.0).lh(20.0))
+                .color(p.text_soft)
+                .max_w(430.0),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(9.0)
+                .child(primary_button(
+                    "pick-archive-hero",
+                    "打开压缩包",
+                    dark,
+                    false,
+                    |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
+                ))
+                .child(secondary_button(
+                    "create-hero",
+                    "新建压缩包",
+                    dark,
+                    false,
+                    |state: &mut AppState, _tx: &mut Tx| {
+                        state.screen = Screen::Create;
+                    },
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(24.0)
+                .pt(8.0)
+                .child(meta_block("01 / LOCAL", "本地处理", "不上传文件", dark))
+                .child(meta_block("02 / DROP", "拖放优先", "直接拖入窗口", dark))
+                .child(meta_block("03 / SAFE", "安全解压", "路径穿越校验", dark)),
+        );
+
+    let drop_zone = col()
+        .w(392.0)
+        .h_full()
+        .min_h(420.0)
+        .padding(22.0)
+        .gap(14.0)
+        .fill(if drop_active {
+            p.accent.alpha(0.09)
+        } else {
+            p.panel
+        })
+        .corners([24.0, 7.0, 24.0, 7.0])
+        .border(
+            if drop_active { 1.5 } else { 1.0 },
+            if drop_active { p.accent } else { p.line_strong },
+        )
         .child(
             row()
                 .w_full()
                 .items_center()
-                .gap(10.0)
-                .child(
-                    text(summary.file_name.clone())
-                        .font(TextStyle::new(22.0, 720.0))
-                        .color(t.text)
-                        .grow(1.0)
-                        .max_lines(1)
-                        .elide_middle(),
-                )
-                .child(badge(summary.format.label(), accent, dark))
-                .child(secondary_button(
-                    "choose-extract",
-                    "解压到…",
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, tx: &mut Tx| pick_extract_folder(state, tx),
-                ))
-                .child(primary_button(
-                    "extract-beside",
-                    "快速解压",
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, _tx: &mut Tx| state.extract_beside_archive(),
-                )),
+                .child(micro_text("DROP TARGET", p.text_muted))
+                .child(el().grow(1.0))
+                .child(badge("ZIP / 7Z / RAR", p.accent, dark)),
         )
         .child(
-            text(path)
-                .font(TextStyle::new(10.5, 400.0))
-                .color(t.text_secondary)
+            col()
                 .w_full()
-                .max_lines(1)
-                .elide_middle(),
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(14.0)
+                .child(
+                    el().size(108.0, 108.0)
+                        .radius(54.0)
+                        .border(1.0, p.accent.alpha(0.45))
+                        .center()
+                        .child(
+                            el().size(68.0, 68.0)
+                                .corners([20.0, 5.0, 20.0, 5.0])
+                                .fill(p.accent.alpha(0.11))
+                                .border(1.0, p.accent.alpha(0.28))
+                                .center()
+                                .child(mono_text("↓", 27.0, 500.0, p.accent)),
+                        ),
+                )
+                .child(heading_text("拖入压缩包", 25.0, p.text))
+                .child(
+                    text("也可以点击按钮选择文件\n浏览内容或解压到独立目录")
+                        .font(TextStyle::new(11.5, 420.0).lh(18.0))
+                        .color(p.text_soft)
+                        .max_lines(2),
+                )
+                .child(primary_button(
+                    "pick-archive-drop",
+                    "选择压缩包",
+                    dark,
+                    false,
+                    |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
+                )),
         )
         .child(
             row()
                 .w_full()
-                .gap(8.0)
-                .child(stat_card(
-                    "条目",
-                    summary.entry_count.to_string(),
-                    format!("{} 个文件", summary.file_count),
-                    false,
-                    dark,
-                ))
-                .child(stat_card(
-                    "原始大小",
-                    format_bytes(summary.total_size),
-                    "解压后".into(),
-                    false,
-                    dark,
-                ))
-                .child(stat_card(
-                    "压缩包大小",
-                    format_bytes(summary.archive_size),
-                    if summary.compressed_size.is_some() {
-                        format!(
-                            "数据区 {}",
-                            format_bytes(summary.compressed_size.unwrap_or(0))
-                        )
-                    } else {
-                        "RAR 未公开压缩大小".into()
-                    },
-                    true,
-                    dark,
-                )),
-        )
+                .items_center()
+                .child(micro_text("CTRL / CMD + O", p.text_muted))
+                .child(el().grow(1.0))
+                .child(micro_text("NO UPLOAD", p.text_muted)),
+        );
+
+    row()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(28.0)
+        .child(left)
+        .child(drop_zone)
 }
+
 fn column_header(title: &'static str, width: Option<f32>, dark: bool, grow: bool) -> El {
-    let t = tok::theme(dark);
-    let mut cell = small_text(title, 10.0, 650.0, t.text_secondary);
+    let p = palette(dark);
+    let mut cell = micro_text(title, p.text_muted);
     if grow {
         cell = cell.grow(1.0);
     }
@@ -935,16 +972,15 @@ fn column_header(title: &'static str, width: Option<f32>, dark: bool, grow: bool
 }
 
 fn entry_row(entry: &voidzip::archive::ArchiveEntry, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
+    let p = palette(dark);
     let (tag, tag_color) = if entry.is_dir {
-        ("DIR".to_owned(), accent)
+        ("DIR".to_owned(), p.accent)
     } else {
         match entry.path.rsplit('.').next() {
             Some(extension) if extension.len() <= 5 => {
-                (extension.to_ascii_uppercase(), t.text_secondary)
+                (extension.to_ascii_uppercase(), p.text_muted)
             }
-            _ => ("FILE".to_owned(), t.text_secondary),
+            _ => ("FILE".to_owned(), p.text_muted),
         }
     };
     let size = if entry.is_dir {
@@ -962,54 +998,193 @@ fn entry_row(entry: &voidzip::archive::ArchiveEntry, dark: bool) -> El {
         }
         _ => "—".into(),
     };
+
     row()
         .w_full()
-        .min_h(38.0)
+        .h(44.0)
         .items_center()
-        .gap(10.0)
-        .px(8.0)
-        .radius(radius::SM)
-        .hover(t.hover)
+        .gap(12.0)
+        .px(10.0)
+        .fill(Color::TRANSPARENT)
+        .hover(p.text.alpha(0.022))
+        .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
         .child(
-            el().size(28.0, 24.0)
-                .radius(6.0)
+            el().w(38.0)
+                .h(24.0)
+                .radius(4.0)
+                .fill(tag_color.alpha(0.08))
                 .center()
-                .fill(tag_color.alpha(0.13))
-                .child(small_text(tag, 8.5, 750.0, tag_color)),
+                .child(micro_text(tag, tag_color)),
         )
         .child(
             text(entry.path.clone())
-                .font(TextStyle::new(11.5, 450.0))
-                .color(if entry.is_dir { accent } else { t.text })
+                .font(TextStyle::new(11.8, 460.0))
+                .color(if entry.is_dir { p.accent } else { p.text })
                 .grow(1.0)
-                .max_lines(1)
-                .elide_middle(),
+                .truncate_fade(),
         )
-        .child(small_text(size, 10.5, 450.0, t.text_secondary).w(92.0))
-        .child(small_text(packed, 10.5, 450.0, t.text_secondary).w(92.0))
-        .child(small_text(ratio, 10.5, 500.0, t.text_secondary).w(56.0))
+        .child(mono_text(size, 10.8, 500.0, p.text_soft).w(92.0))
+        .child(mono_text(packed, 10.8, 500.0, p.text_soft).w(92.0))
+        .child(mono_text(ratio, 10.5, 560.0, p.text_muted).w(55.0))
         .child(if entry.encrypted {
-            small_text("锁", 10.0, 700.0, accent).w(20.0)
+            micro_text("ENC", p.accent).w(28.0)
         } else {
-            el().w(20.0)
+            el().w(28.0)
         })
 }
+
+fn info_line(label: &'static str, value: String, dark: bool, emphasis: bool) -> El {
+    let p = palette(dark);
+    row()
+        .w_full()
+        .items_center()
+        .child(micro_text(label, p.text_muted))
+        .child(el().grow(1.0))
+        .child(mono_text(
+            value,
+            11.5,
+            if emphasis { 680.0 } else { 520.0 },
+            if emphasis { p.accent } else { p.text },
+        ))
+}
+
+fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
+    let p = palette(dark);
+    let ratio = summary.compression_ratio();
+    let ratio_text = ratio
+        .map(|value| format!("{:.1}%", value * 100.0))
+        .unwrap_or_else(|| "—".into());
+    let bar_width = ratio.map(|value| (246.0 * value.clamp(0.0, 1.0)).max(3.0) as f32);
+
+    let mut panel =
+        col()
+            .w(282.0)
+            .h_full()
+            .padding(18.0)
+            .gap(13.0)
+            .fill(p.panel)
+            .corners([20.0, 7.0, 20.0, 7.0])
+            .border(1.0, p.line)
+            .child(micro_text("ARCHIVE PROFILE", p.text_muted))
+            .child(
+                row()
+                    .w_full()
+                    .items_end()
+                    .gap(10.0)
+                    .child(mono_text(summary.format.label(), 42.0, 800.0, p.accent).grow(1.0))
+                    .child(badge(
+                        format!("{} ITEMS", summary.entry_count),
+                        p.text_soft,
+                        dark,
+                    )),
+            )
+            .child(
+                text(summary.file_name.clone())
+                    .font(TextStyle::new(11.5, 520.0))
+                    .color(p.text_soft)
+                    .max_lines(2)
+                    .elide_middle(),
+            )
+            .child(divider(dark))
+            .child(info_line(
+                "FILES",
+                summary.file_count.to_string(),
+                dark,
+                false,
+            ))
+            .child(info_line(
+                "ORIGINAL",
+                format_bytes(summary.total_size),
+                dark,
+                false,
+            ))
+            .child(info_line(
+                "ON DISK",
+                format_bytes(summary.archive_size),
+                dark,
+                false,
+            ))
+            .child(info_line(
+                "PACKED DATA",
+                summary
+                    .compressed_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "NOT EXPOSED".into()),
+                dark,
+                false,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .gap(7.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .child(micro_text("COMPRESSION", p.text_muted))
+                            .child(el().grow(1.0))
+                            .child(mono_text(ratio_text, 11.0, 650.0, p.accent)),
+                    )
+                    .child(row().w_full().h(4.0).radius(2.0).fill(p.line_strong).child(
+                        el().w(bar_width.unwrap_or(3.0)).h(4.0).radius(2.0).fill(
+                            if ratio.is_some() {
+                                p.accent
+                            } else {
+                                p.text_muted.alpha(0.35)
+                            },
+                        ),
+                    )),
+            )
+            .child(el().grow(1.0))
+            .child(
+                primary_button(
+                    "extract-quick",
+                    "快速解压",
+                    dark,
+                    state.busy,
+                    |state: &mut AppState, _tx: &mut Tx| state.extract_beside_archive(),
+                )
+                .w_full(),
+            )
+            .child(
+                secondary_button(
+                    "extract-choose",
+                    "选择解压位置",
+                    dark,
+                    state.busy,
+                    |state: &mut AppState, tx: &mut Tx| pick_extract_folder(state, tx),
+                )
+                .w_full(),
+            )
+            .child(micro_text("同名目录自动编号，不覆盖已有内容", p.text_muted));
+
+    if summary.format == ArchiveFormat::Rar {
+        panel = panel.child(micro_text("RAR IS READ-ONLY", p.text_muted));
+    }
+    panel
+}
+
 fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
-    let t = tok::theme(dark);
+    let p = palette(dark);
+    let path = state
+        .archive_path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+
     let mut list = col()
         .key("entry-list")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(1.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(18.0);
+        .scroll_edge_fade(16.0);
     if summary.entries.is_empty() {
-        list = list.child(col().w_full().h(180.0).center().child(small_text(
+        list = list.child(col().w_full().h(190.0).center().child(small_text(
             "这个压缩包没有条目",
             12.0,
             450.0,
-            t.text_secondary,
+            p.text_muted,
         )));
     } else {
         for entry in &summary.entries {
@@ -1017,71 +1192,101 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         }
     }
 
-    col()
-        .w_full()
+    let main = col()
+        .grow(1.0)
         .h_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(archive_header(state, summary, dark))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(micro_text("OPEN ARCHIVE", p.accent))
+                .child(
+                    display_text(summary.file_name.clone(), 31.0, p.text)
+                        .max_lines(1)
+                        .elide_middle(),
+                )
+                .child(
+                    text(path)
+                        .font(TextStyle::new(10.5, 420.0))
+                        .color(p.text_muted)
+                        .w_full()
+                        .max_lines(1)
+                        .elide_middle(),
+                ),
+        )
+        .child(el().h(8.0))
         .child(
             row()
                 .w_full()
                 .h(24.0)
                 .items_center()
-                .gap(10.0)
-                .px(8.0)
-                .child(el().w(28.0))
-                .child(column_header("条目名称", None, dark, true))
-                .child(column_header("原始", Some(92.0), dark, false))
-                .child(column_header("压缩", Some(92.0), dark, false))
-                .child(column_header("占比", Some(56.0), dark, false))
-                .child(el().w(20.0)),
+                .gap(12.0)
+                .px(10.0)
+                .child(el().w(38.0))
+                .child(column_header("PATH", None, dark, true))
+                .child(column_header("SIZE", Some(92.0), dark, false))
+                .child(column_header("PACKED", Some(92.0), dark, false))
+                .child(column_header("RATIO", Some(55.0), dark, false))
+                .child(el().w(28.0)),
         )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(list)
-}
-fn input_row(index: usize, path: &Path, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let name = display_name(path);
-    let kind = if path.is_dir() { "文件夹" } else { "文件" };
+        .child(divider(dark))
+        .child(list);
+
     row()
         .w_full()
-        .h(42.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(22.0)
+        .child(main)
+        .child(summary_panel(state, summary, dark))
+}
+
+fn input_row(index: usize, path: &Path, dark: bool) -> El {
+    let p = palette(dark);
+    let name = display_name(path);
+    let kind = if path.is_dir() { "FOLDER" } else { "FILE" };
+    row()
+        .w_full()
+        .h(48.0)
         .items_center()
-        .gap(10.0)
-        .padding(8.0)
-        .radius(radius::SM)
-        .hover(t.hover)
+        .gap(11.0)
+        .px(9.0)
+        .fill(Color::TRANSPARENT)
+        .hover(p.text.alpha(0.022))
+        .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
         .child(
-            el().size(30.0, 26.0)
-                .radius(7.0)
+            el().w(38.0)
+                .h(26.0)
+                .radius(4.0)
+                .fill(p.text_muted.alpha(0.08))
                 .center()
-                .fill(t.control_track)
-                .child(small_text(
-                    if path.is_dir() { "DIR" } else { "FILE" },
-                    8.0,
-                    700.0,
-                    t.text_secondary,
-                )),
+                .child(micro_text(kind, p.text_muted)),
         )
         .child(
-            small_text(name, 11.5, 500.0, t.text)
+            small_text(name, 12.0, 520.0, p.text)
                 .grow(1.0)
-                .max_lines(1)
-                .elide_middle(),
+                .truncate_fade(),
         )
-        .child(small_text(kind, 10.0, 450.0, t.text_secondary).w(54.0))
+        .child(micro_text(
+            if path.is_dir() { "TREE" } else { "ITEM" },
+            p.text_muted,
+        ))
         .child(
             el().key(format!("remove-input-{index}"))
                 .role("button")
                 .label(format!("移除 {}", path.display()))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .size(24.0, 24.0)
-                .radius(6.0)
+                .size(26.0, 26.0)
+                .radius(4.0)
                 .center()
-                .hover(t.press)
-                .child(small_text("×", 15.0, 500.0, t.text_secondary))
+                .hover(p.text.alpha(0.06))
+                .press(p.text.alpha(0.1))
+                .focus_ring(1.5, 2.0, p.accent.alpha(0.55))
+                .child(mono_text("×", 15.0, 500.0, p.text_muted))
                 .on_press(move |state: &mut AppState, _tx: &mut Tx| {
                     if index < state.create_inputs.len() {
                         state.create_inputs.remove(index);
@@ -1089,47 +1294,98 @@ fn input_row(index: usize, path: &Path, dark: bool) -> El {
                 }),
         )
 }
-fn create_view(state: &AppState, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
-    let can_create = !state.create_inputs.is_empty() && !state.busy;
 
-    let zip_active = state.create_format == ArchiveFormat::Zip;
-    let sevenz_active = state.create_format == ArchiveFormat::SevenZ;
-    let set_zip = |state: &mut AppState, _tx: &mut Tx| state.create_format = ArchiveFormat::Zip;
-    let set_sevenz =
-        |state: &mut AppState, _tx: &mut Tx| state.create_format = ArchiveFormat::SevenZ;
-    let format_zip = if zip_active {
-        primary_button("format-zip", "ZIP", dark, false, set_zip)
-    } else {
-        secondary_button("format-zip", "ZIP", dark, false, set_zip)
-    };
-    let format_sevenz = if sevenz_active {
-        primary_button("format-7z", "7Z", dark, false, set_sevenz)
-    } else {
-        secondary_button("format-7z", "7Z", dark, false, set_sevenz)
-    };
+fn format_choice<F>(
+    key: &'static str,
+    label: &'static str,
+    detail: &'static str,
+    selected: bool,
+    dark: bool,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut AppState, &mut Tx) + 'static,
+{
+    let p = palette(dark);
+    col()
+        .key(key)
+        .role("radio")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .padding(11.0)
+        .gap(3.0)
+        .corners([9.0, 3.0, 9.0, 3.0])
+        .fill(if selected {
+            p.accent.alpha(0.1)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.text.alpha(0.035))
+        .press(p.text.alpha(0.07))
+        .border(
+            1.0,
+            if selected {
+                p.accent.alpha(0.55)
+            } else {
+                p.line
+            },
+        )
+        .hover_border(if selected { p.accent } else { p.line_strong })
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
+        .motion(tok::motion::SNAPPY)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    mono_text(label, 18.0, 760.0, if selected { p.accent } else { p.text })
+                        .grow(1.0),
+                )
+                .child(if selected {
+                    micro_text("SELECTED", p.accent)
+                } else {
+                    el().w(0.0)
+                }),
+        )
+        .child(small_text(detail, 10.2, 420.0, p.text_muted))
+        .on_press(on_press)
+}
+
+fn create_view(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    let can_create = !state.create_inputs.is_empty() && !state.busy;
+    let zip_selected = state.create_format == ArchiveFormat::Zip;
+    let sevenz_selected = state.create_format == ArchiveFormat::SevenZ;
 
     let mut input_list = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(2.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(14.0);
     if state.create_inputs.is_empty() {
         input_list = input_list.child(
             col()
                 .w_full()
-                .h(190.0)
+                .h(210.0)
                 .center()
-                .gap(7.0)
-                .child(small_text("还没有待压缩项目", 15.0, 650.0, t.text))
+                .gap(8.0)
+                .child(
+                    el().size(42.0, 42.0)
+                        .radius(21.0)
+                        .border(1.0, p.line_strong)
+                        .center()
+                        .child(mono_text("+", 19.0, 400.0, p.text_muted)),
+                )
+                .child(heading_text("还没有待压缩项目", 16.0, p.text))
                 .child(small_text(
                     "添加文件或文件夹后即可创建压缩包",
-                    11.0,
-                    400.0,
-                    t.text_secondary,
+                    10.8,
+                    420.0,
+                    p.text_muted,
                 )),
         );
     } else {
@@ -1138,48 +1394,24 @@ fn create_view(state: &AppState, dark: bool) -> El {
         }
     }
 
-    col()
-        .w_full()
+    let left = col()
+        .grow(1.0)
         .h_full()
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(14.0)
+        .gap(13.0)
         .child(
             row()
                 .w_full()
-                .items_center()
-                .gap(12.0)
+                .items_end()
+                .gap(10.0)
                 .child(
                     col()
                         .grow(1.0)
-                        .gap(2.0)
-                        .child(
-                            text("新建压缩包")
-                                .font(TextStyle::new(22.0, 720.0))
-                                .color(t.text),
-                        )
-                        .child(small_text(
-                            "选择格式与内容，然后保存到本地",
-                            11.0,
-                            400.0,
-                            t.text_secondary,
-                        )),
+                        .gap(4.0)
+                        .child(micro_text("BUILD / INPUTS", p.accent))
+                        .child(display_text("选择要打包的内容", 31.0, p.text)),
                 )
-                .child(small_text("格式", 10.0, 650.0, t.text_secondary))
-                .child(format_zip)
-                .child(format_sevenz),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(small_text(
-                    format!("{} 个待压缩项目", state.create_inputs.len()),
-                    11.0,
-                    550.0,
-                    accent,
-                ))
-                .child(el().grow(1.0))
                 .child(secondary_button(
                     "add-files",
                     "添加文件",
@@ -1195,7 +1427,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
                     |state: &mut AppState, tx: &mut Tx| pick_create_folder(state, tx),
                 ))
                 .child(if !state.create_inputs.is_empty() {
-                    secondary_button(
+                    quiet_button(
                         "clear-inputs",
                         "清空",
                         dark,
@@ -1214,50 +1446,98 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(10.0)
-                .radius(radius::MD)
-                .fill(t.bg.alpha(0.28))
-                .border(1.0, t.separator)
+                .padding(8.0)
+                .fill(p.panel)
+                .corners([18.0, 6.0, 18.0, 6.0])
+                .border(1.0, p.line)
                 .child(input_list),
-        )
+        );
+
+    let right = col()
+        .w(286.0)
+        .h_full()
+        .padding(18.0)
+        .gap(13.0)
+        .fill(p.panel_alt)
+        .corners([20.0, 7.0, 20.0, 7.0])
+        .border(1.0, p.line)
+        .child(micro_text("OUTPUT PROFILE", p.text_muted))
+        .child(heading_text("打包设置", 23.0, p.text))
+        .child(small_text(
+            "选择容器格式，然后保存到本地。",
+            10.6,
+            420.0,
+            p.text_soft,
+        ))
+        .child(el().h(4.0))
+        .child(format_choice(
+            "format-zip",
+            "ZIP",
+            "Deflate · 兼容性优先",
+            zip_selected,
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| state.create_format = ArchiveFormat::Zip,
+        ))
+        .child(format_choice(
+            "format-7z",
+            "7Z",
+            "LZMA2 · 更高压缩率",
+            sevenz_selected,
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| state.create_format = ArchiveFormat::SevenZ,
+        ))
+        .child(divider(dark))
+        .child(info_line(
+            "ITEMS",
+            state.create_inputs.len().to_string(),
+            dark,
+            false,
+        ))
+        .child(info_line(
+            "ENGINE",
+            if zip_selected {
+                "DEFLATE".into()
+            } else {
+                "LZMA2".into()
+            },
+            dark,
+            false,
+        ))
+        .child(info_line(
+            "EXTENSION",
+            format!(".{}", state.create_format.extension()),
+            dark,
+            true,
+        ))
+        .child(el().grow(1.0))
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(10.0)
-                .child(small_text(
-                    if state.create_format.can_create() {
-                        "压缩在后台执行，不会阻塞界面"
-                    } else {
-                        "当前格式只支持读取"
-                    },
-                    10.5,
-                    400.0,
-                    t.text_secondary,
-                ))
-                .child(el().grow(1.0))
-                .child(primary_button(
-                    "create-confirm",
-                    "创建压缩包",
-                    dark,
-                    !can_create,
-                    |state: &mut AppState, tx: &mut Tx| save_new_archive(state, tx),
-                )),
+            primary_button(
+                "create-confirm",
+                "创建压缩包",
+                dark,
+                !can_create,
+                |state: &mut AppState, tx: &mut Tx| save_new_archive(state, tx),
+            )
+            .w_full(),
         )
+        .child(micro_text("后台执行，不阻塞界面", p.text_muted));
+
+    row()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(22.0)
+        .child(left)
+        .child(right)
 }
+
 fn status_bar(state: &AppState, dark: bool) -> El {
-    let t = tok::theme(dark);
-    let accent = tok::accent(ACCENT_INDEX, dark);
+    let p = palette(dark);
     let (message, color) = if let Some(message) = &state.message {
         let color = match message.tone {
-            MessageTone::Info => t.text_secondary,
-            MessageTone::Success => accent,
-            MessageTone::Error => Color {
-                r: 0.95,
-                g: 0.32,
-                b: 0.34,
-                a: 1.0,
-            },
+            MessageTone::Info => p.text_muted,
+            MessageTone::Success => p.success,
+            MessageTone::Error => p.danger,
         };
         (message.text.clone(), color)
     } else if state.busy {
@@ -1268,106 +1548,113 @@ fn status_bar(state: &AppState, dark: bool) -> El {
                 state.task_label.as_deref().unwrap_or("处理中"),
                 dots
             ),
-            accent,
+            p.accent,
         )
     } else {
-        ("就绪".into(), t.text_secondary)
+        ("就绪".into(), p.text_muted)
     };
 
     let mut left = row()
         .items_center()
         .gap(8.0)
         .grow(1.0)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if state.busy {
-            accent
-        } else {
-            t.text_secondary
-        }))
+        .child(
+            el().size(5.0, 5.0)
+                .radius(2.5)
+                .fill(if state.busy { p.accent } else { color }),
+        )
         .child(
             text(message)
-                .font(TextStyle::new(10.5, 450.0))
+                .font(TextStyle::new(10.4, 440.0))
                 .color(color)
                 .max_lines(1)
                 .elide_middle(),
         );
     if state.last_output.is_some() {
-        left = left.child(secondary_button(
-            "reveal-output",
-            "显示位置",
-            dark,
-            false,
-            |state: &mut AppState, tx: &mut Tx| {
-                if let Some(path) = &state.last_output {
-                    let target = if path.is_dir() {
-                        path.clone()
-                    } else {
-                        path.parent().unwrap_or(path).to_owned()
-                    };
-                    if let Err(error) = tx.reveal_path(target) {
-                        state.message = Some(Message::error(error.to_string()));
+        left = left.child(
+            el().key("reveal-output")
+                .role("button")
+                .label("显示输出位置")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(2.0)
+                .radius(3.0)
+                .hover(p.text.alpha(0.04))
+                .focus_ring(1.0, 2.0, p.accent.alpha(0.55))
+                .child(micro_text("显示位置", p.accent))
+                .on_press(|state: &mut AppState, tx: &mut Tx| {
+                    if let Some(path) = &state.last_output {
+                        let target = if path.is_dir() {
+                            path.clone()
+                        } else {
+                            path.parent().unwrap_or(path).to_owned()
+                        };
+                        if let Err(error) = tx.reveal_path(target) {
+                            state.message = Some(Message::error(error.to_string()));
+                        }
                     }
-                }
-            },
-        ));
+                }),
+        );
     }
 
     row()
         .w_full()
-        .h(30.0)
+        .h(27.0)
         .items_center()
         .gap(10.0)
         .px(2.0)
         .child(left)
-        .child(small_text(
-            "ZIP · 7Z · RAR    VZ 规划中",
-            9.5,
-            450.0,
-            t.text_secondary,
-        ))
+        .child(micro_text("LOCAL ONLY / ZIP / 7Z / RAR", p.text_muted))
 }
+
 fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = cx.system_dark();
-    let t = tok::theme(dark);
+    let p = palette(dark);
 
-    let content = match state.screen {
+    let content_view = match state.screen {
         Screen::Browse => match &state.summary {
             Some(summary) => archive_view(state, summary, dark),
             None => empty_browse(dark, state.drop_active),
         },
         Screen::Create => create_view(state, dark),
     };
+    let content = col().w_full().grow(1.0).min_h(0.0).child(content_view);
 
-    let workspace = col()
-        .grow(1.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(14.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(content);
-
-    let body = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(12.0)
-        .child(sidebar(state, dark))
-        .child(workspace);
-
-    col()
+    let shell = col()
         .w_full()
         .h_full()
         .padding(18.0)
-        .gap(12.0)
-        .fill(t.bg)
+        .gap(14.0)
+        .fill(p.surface)
+        .corners([22.0, 8.0, 22.0, 8.0])
+        .border(1.0, p.line)
         .child(top_bar(state, dark))
-        .child(body)
+        .child(content)
         .child(status_bar(state, dark))
         .on_drop_hover(|state: &mut AppState, over, _tx: &mut Tx| state.drop_active = over)
-        .on_drop_files(|state: &mut AppState, files, _tx: &mut Tx| state.handle_drop(files))
+        .on_drop_files(|state: &mut AppState, files, _tx: &mut Tx| state.handle_drop(files));
+
+    let mut root = col().w_full().h_full().padding(10.0).fill(p.bg);
+    root = root.child(
+        el().key("ambient-ring-large")
+            .absolute(760.0, -510.0)
+            .size(820.0, 820.0)
+            .radius(410.0)
+            .fill(Color::TRANSPARENT)
+            .border(1.0, p.accent.alpha(0.045)),
+    );
+    root = root.child(
+        el().key("ambient-ring-small")
+            .absolute(870.0, -300.0)
+            .size(500.0, 500.0)
+            .radius(250.0)
+            .fill(Color::TRANSPARENT)
+            .border(1.0, p.line),
+    );
+    root.child(shell)
 }
+
 fn demo_summary() -> ArchiveSummary {
     let names = [
         ("project/src/main.rs", 18_420_u64, true),
@@ -1419,7 +1706,7 @@ fn demo_summary() -> ArchiveSummary {
 fn main() {
     rune::set_app_id("dev.voidzip.app");
     let spec = AppSpec::<AppState> {
-        min_size: Some((900.0, 600.0)),
+        min_size: Some((960.0, 640.0)),
         families: (SANS_FAMILIES, MONO_FAMILIES),
         setup: Some(setup),
         poll: Some(poll),
@@ -1460,6 +1747,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime() -> rune::Runtime<AppState> {
+        use rune::Env;
+        let mut runtime =
+            rune::Runtime::new(AppState::new(), view, WINDOW_SIZE, Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    #[test]
+    fn redesigned_navigation_switches_workspaces() {
+        let mut runtime = runtime();
+        let (x, y) = runtime.find("nav-build").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.screen, Screen::Create);
+
+        let (x, y) = runtime.find("nav-archive").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.screen, Screen::Browse);
+    }
+
+    #[test]
+    fn empty_state_actions_are_discoverable() {
+        let runtime = runtime();
+        assert!(runtime.find("pick-archive-hero").is_some());
+        assert!(runtime.find("create-hero").is_some());
+        assert!(runtime.find("pick-archive-drop").is_some());
+    }
 
     #[test]
     fn duplicate_extraction_directories_are_numbered() {
