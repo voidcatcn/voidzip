@@ -652,6 +652,8 @@ where
         })
         .h(36.0)
         .px(padding)
+        .items_center()
+        .justify_center()
         .radius(8.0)
         .fill(fill)
         .hover(hover)
@@ -752,6 +754,7 @@ fn nav_tab(
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .items_center()
         .gap(6.0)
         .px(8.0)
         .pt(8.0)
@@ -927,12 +930,18 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                         ),
                 )
                 .child(heading_text("拖入压缩包", 25.0, p.text))
-                .child(
-                    text("也可以点击按钮选择文件\n浏览内容或解压到独立目录")
-                        .font(TextStyle::new(11.5, 420.0).lh(18.0))
-                        .color(p.text_soft)
-                        .max_lines(2),
-                )
+                .child(small_text(
+                    "也可以点击按钮选择文件",
+                    11.5,
+                    420.0,
+                    p.text_soft,
+                ))
+                .child(small_text(
+                    "浏览内容或解压到独立目录",
+                    11.5,
+                    420.0,
+                    p.text_soft,
+                ))
                 .child(primary_button(
                     "pick-archive-drop",
                     "选择压缩包",
@@ -966,7 +975,7 @@ fn column_header(title: &'static str, width: Option<f32>, dark: bool, grow: bool
         cell = cell.grow(1.0);
     }
     if let Some(width) = width {
-        cell = cell.w(width);
+        cell = row().w(width).justify_end().child(cell);
     }
     cell
 }
@@ -1023,11 +1032,29 @@ fn entry_row(entry: &voidzip::archive::ArchiveEntry, dark: bool) -> El {
                 .grow(1.0)
                 .truncate_fade(),
         )
-        .child(mono_text(size, 10.8, 500.0, p.text_soft).w(92.0))
-        .child(mono_text(packed, 10.8, 500.0, p.text_soft).w(92.0))
-        .child(mono_text(ratio, 10.5, 560.0, p.text_muted).w(55.0))
+        .child(
+            row()
+                .w(92.0)
+                .justify_end()
+                .child(mono_text(size, 10.8, 500.0, p.text_soft)),
+        )
+        .child(
+            row()
+                .w(92.0)
+                .justify_end()
+                .child(mono_text(packed, 10.8, 500.0, p.text_soft)),
+        )
+        .child(
+            row()
+                .w(55.0)
+                .justify_end()
+                .child(mono_text(ratio, 10.5, 560.0, p.text_muted)),
+        )
         .child(if entry.encrypted {
-            micro_text("ENC", p.accent).w(28.0)
+            row()
+                .w(28.0)
+                .justify_center()
+                .child(micro_text("ENC", p.accent))
         } else {
             el().w(28.0)
         })
@@ -1403,7 +1430,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .child(
             row()
                 .w_full()
-                .items_end()
+                .items_center()
                 .gap(10.0)
                 .child(
                     col()
