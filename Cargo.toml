@@ -1,0 +1,30 @@
+[package]
+name = "voidzip"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A native archive manager built with Rust and Rune"
+build = "build.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d", features = ["native-file-dialog"] }
+sevenz-rust2 = "0.28.0"
+thiserror = "2.0"
+unrar = "0.5.8"
+walkdir = "2.5"
+zip = "9.9.0"
+
+[dev-dependencies]
+tempfile = "3.23"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
