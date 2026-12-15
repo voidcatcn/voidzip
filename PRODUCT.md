@@ -48,6 +48,7 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 - ZIP 路径穿越校验，7Z/RAR 使用安全路径处理，符号链接当前拒绝。
 - 重名顶层项目自动去重。
 - 快捷键：Ctrl/Command + O 打开归档，Ctrl/Command + N 新建。
+- Windows 资源管理器右键菜单：对所选文件/文件夹启用“使用 VoidZip 压缩”，使用 HKCU 注册的 IExplorerCommand。
 
 开放决策：
 

@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+mod shell_menu;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -2014,9 +2017,8 @@ fn demo_summary() -> ArchiveSummary {
     }
 }
 
-fn main() {
-    rune::set_app_id("dev.voidzip.app");
-    let spec = AppSpec::<AppState> {
+fn app_spec() -> AppSpec<AppState> {
+    AppSpec::<AppState> {
         min_size: Some((960.0, 640.0)),
         families: (SANS_FAMILIES, MONO_FAMILIES),
         setup: Some(setup),
@@ -2081,13 +2083,78 @@ fn main() {
             }),
         ],
         ..AppSpec::new("VoidZip", WINDOW_SIZE, AppState::new, view)
-    };
-
-    App::new(spec)
-        .on_open_files(|state: &mut AppState, files, _| state.handle_drop(files))
-        .run();
+    }
 }
 
+fn state_from_compress_args(args: &[std::ffi::OsString]) -> Option<AppState> {
+    let index = args
+        .iter()
+        .position(|arg| arg.to_string_lossy() == "--compress")?;
+    let mut state = AppState::new();
+    let paths: Vec<PathBuf> = args.iter().skip(index + 1).map(PathBuf::from).collect();
+    state.add_inputs(paths);
+    state.screen = Screen::Create;
+    if state.create_inputs.is_empty() {
+        state.message = Some(Message::error("右键菜单没有传入选中的文件或文件夹"));
+    } else {
+        state.message = Some(Message::info(format!(
+            "已从右键菜单添加 {} 个项目",
+            state.create_inputs.len()
+        )));
+    }
+    Some(state)
+}
+
+fn run_app(initial_state: Option<AppState>) {
+    let app = App::new(app_spec())
+        .on_open_files(|state: &mut AppState, files, _| state.handle_drop(files));
+    if let Some(state) = initial_state {
+        app.with_state(state).args(Vec::<String>::new()).run();
+    } else {
+        app.run();
+    }
+}
+
+fn main() {
+    rune::set_app_id("dev.voidzip.app");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    #[cfg(windows)]
+    {
+        if args
+            .iter()
+            .any(|arg| arg.to_string_lossy() == "--install-shell-menu")
+        {
+            match shell_menu::install_current_user() {
+                Ok(()) => println!("VoidZip 右键菜单已启用。"),
+                Err(error) => {
+                    eprintln!("启用右键菜单失败：{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        if args
+            .iter()
+            .any(|arg| arg.to_string_lossy() == "--uninstall-shell-menu")
+        {
+            match shell_menu::uninstall_current_user() {
+                Ok(()) => println!("VoidZip 右键菜单已移除。"),
+                Err(error) => {
+                    eprintln!("移除右键菜单失败：{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        if let Some(state) = state_from_compress_args(&args) {
+            run_app(Some(state));
+            return;
+        }
+    }
+
+    run_app(None);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2126,6 +2193,20 @@ mod tests {
                 && child[1] + child[3] <= parent[1] + parent[3] + epsilon,
             "{child_key} {child:?} must stay inside {parent_key} {parent:?}"
         );
+    }
+
+    #[test]
+    fn shell_compress_arguments_seed_the_build_screen() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("report.txt");
+        std::fs::write(&file, b"report").unwrap();
+        let args = [
+            std::ffi::OsString::from("--compress"),
+            file.clone().into_os_string(),
+        ];
+        let state = state_from_compress_args(&args).unwrap();
+        assert_eq!(state.screen, Screen::Create);
+        assert_eq!(state.create_inputs, vec![file]);
     }
 
     #[test]

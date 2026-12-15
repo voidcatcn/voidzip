@@ -38,6 +38,24 @@ Release 构建：
 cargo build --release
 ```
 
+### Windows 右键菜单
+
+Windows 10- 的经典菜单与 Windows 11 的 Explorer Command 菜单共用原生 `IExplorerCommand` 扩展。启用脚本会先构建应用和 `voidzip_shell.dll`，再把菜单与 COM 类写入当前用户的 `HKEY_CURRENT_USER\Software\Classes`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install-shell-menu.ps1
+```
+
+启用后，在资源管理器中选中一个或多个文件/文件夹并右键，点击“使用 VoidZip 压缩”，VoidZip 会打开打包页并预填所选项目。脚本不会修改系统级注册表，也不需要管理员权限。
+
+移除菜单：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/uninstall-shell-menu.ps1
+```
+
+如果菜单没有立即出现，重新打开资源管理器窗口即可。`voidzip.exe` 与 `voidzip_shell.dll` 必须保持在同一个目录。
+
 Rune 固定在 `dev` 提交 `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`，并通过根 `Cargo.toml` 中同版本的 `[patch.crates-io]` 锁定对应分支依赖。
 
 ### Windows 链接说明
@@ -79,8 +97,11 @@ src/
   archive/zip.rs      # ZIP 后端
   archive/sevenz.rs   # 7Z 后端
   archive/rar.rs      # RAR 只读后端
+  shell_menu.rs       # Windows HKCU 右键菜单注册/移除
   main.rs             # Rune 应用、文件对话框、后台任务和界面
   lib.rs              # 可测试归档库入口
+windows/shell/        # 独立 Rust IExplorerCommand Shell 扩展
+scripts/              # 右键菜单启用/移除脚本
 ```
 
 设计原则：UI 只依赖 `voidzip::archive` 的格式中立接口；后端细节留在各自模块。这样后续加入 VZ 时无需把格式特例散落到界面层。

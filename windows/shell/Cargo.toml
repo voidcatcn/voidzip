@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "voidzip-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VoidZip Windows Explorer context menu extension"
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+windows-core = "0.62"
+winreg = "0.56"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }

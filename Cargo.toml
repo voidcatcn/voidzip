@@ -15,6 +15,9 @@ unrar = "0.5.8"
 walkdir = "2.5"
 zip = "9.9.0"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d" }
