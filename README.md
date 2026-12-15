@@ -46,6 +46,8 @@ Windows 10- 的经典菜单与 Windows 11 的 Explorer Command 菜单共用原�
 powershell -ExecutionPolicy Bypass -File scripts/install-shell-menu.ps1
 ```
 
+也可以在应用顶部进入 **设置** 页管理右键菜单：总开关、四个子命令显示开关、“应用配置”和“打开应用目录”都在应用内完成，不需要手工编辑注册表。
+
 启用后，在资源管理器中选中一个或多个文件/文件夹并右键，会出现 **VoidZip** 子菜单：
 
 - **打开压缩界面**：打开打包页并预填所选项目。
@@ -53,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-shell-menu.ps1
 - **压缩为 7Z**：在所选位置创建标准 7Z。
 - **压缩为最小**：分别试压 ZIP 与 7Z 的自动择优结果，保留更小的文件。
 
-自动生成的压缩包遇到同名文件时会追加 ` (2)`，不会覆盖已有归档。脚本不会修改系统级注册表，也不需要管理员权限。
+自动生成的压缩包遇到同名文件时会追加 ` (2)`，不会覆盖已有归档。应用和脚本都只写入当前用户配置，不修改系统级注册表，也不需要管理员权限。
 
 移除菜单：
 
@@ -94,7 +96,7 @@ cargo run -- --snap artifacts/archive.png --scene archive
 cargo run -- --snap artifacts/create.png --scene create
 ```
 
-可用场景：`empty`、`archive`、`create`、`create-auto`、`busy`、`loading`、`error`、`create-long`。
+可用场景：`empty`、`archive`、`create`、`create-auto`、`settings`、`settings-off`、`busy`、`loading`、`error`、`create-long`。
 
 ## 结构
 

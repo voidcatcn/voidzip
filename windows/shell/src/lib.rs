@@ -23,6 +23,7 @@ use winreg::enums::HKEY_CURRENT_USER;
 
 const CLSID_VOIDZIP_MENU: GUID = GUID::from_u128(0x6f8d48d7_6425_45f8_a50a_1b91f1bb8a91);
 const APP_KEY: &str = "Software\\VoidZip\\Shell";
+const CONFIG_KEY: &str = "Software\\VoidZip\\Config";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,28 @@ pub fn submenu_entries() -> [(&'static str, &'static str); 4] {
                 .expect("subcommands always carry an argument"),
         )
     })
+}
+
+fn actions_for(enabled: [bool; 4]) -> Vec<MenuAction> {
+    MenuAction::SUBCOMMANDS
+        .into_iter()
+        .zip(enabled)
+        .filter_map(|(action, enabled)| enabled.then_some(action))
+        .collect()
+}
+
+pub fn visible_submenu_entries(enabled: [bool; 4]) -> Vec<(&'static str, &'static str)> {
+    actions_for(enabled)
+        .into_iter()
+        .map(|action| {
+            (
+                action.title(),
+                action
+                    .argument()
+                    .expect("subcommands always carry an argument"),
+            )
+        })
+        .collect()
 }
 
 impl MenuAction {
@@ -71,6 +94,28 @@ impl MenuAction {
             Self::CompressSevenZ => "在当前位置创建 7Z 压缩包",
             Self::CompressMinimum => "比较 ZIP 与 7Z，保留体积更小的压缩包",
         }
+    }
+
+    fn setting_name(self) -> Option<&'static str> {
+        match self {
+            Self::Root => None,
+            Self::OpenInterface => Some("ShowOpenInterface"),
+            Self::CompressZip => Some("ShowCompressZip"),
+            Self::CompressSevenZ => Some("ShowCompress7z"),
+            Self::CompressMinimum => Some("ShowCompressMinimum"),
+        }
+    }
+
+    fn is_enabled(self) -> bool {
+        let Some(name) = self.setting_name() else {
+            return true;
+        };
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        hkcu.open_subkey(CONFIG_KEY)
+            .ok()
+            .and_then(|key| key.get_value::<u32, _>(name).ok())
+            .map(|value| value != 0)
+            .unwrap_or(true)
     }
 
     fn argument(self) -> Option<&'static str> {
@@ -173,12 +218,15 @@ impl IExplorerCommand_Impl for VoidZipCommand_Impl {
 
 #[implement(IEnumExplorerCommand)]
 struct CommandEnumerator {
+    actions: Vec<MenuAction>,
     next: AtomicUsize,
 }
 
 impl CommandEnumerator {
     fn new() -> Self {
+        let actions = actions_for(MenuAction::SUBCOMMANDS.map(MenuAction::is_enabled));
         Self {
+            actions,
             next: AtomicUsize::new(0),
         }
     }
@@ -197,7 +245,7 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         let mut written = 0u32;
         while written < celt {
             let index = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(action) = MenuAction::SUBCOMMANDS.get(index).copied() else {
+            let Some(action) = self.actions.get(index).copied() else {
                 break;
             };
             let command: IExplorerCommand = VoidZipCommand { action }.into();
@@ -226,6 +274,7 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
 
     fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
         let clone = CommandEnumerator {
+            actions: self.actions.clone(),
             next: AtomicUsize::new(self.next.load(Ordering::Relaxed)),
         };
         Ok(clone.into())

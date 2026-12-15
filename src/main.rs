@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(windows)]
 mod shell_menu;
 
 use std::path::{Path, PathBuf};
@@ -63,6 +62,7 @@ const MONO_FAMILIES: &str = "Noto Sans Mono, monospace";
 enum Screen {
     Browse,
     Create,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +108,8 @@ struct AppState {
     create_inputs: Vec<PathBuf>,
     create_format: ArchiveFormat,
     auto_compress: bool,
+    shell_menu_config: shell_menu::ShellMenuConfig,
+    shell_menu_saved: shell_menu::ShellMenuConfig,
     busy: bool,
     task_label: Option<String>,
     spinner_step: u64,
@@ -123,6 +125,7 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         let (events_tx, events_rx) = mpsc::channel();
+        let shell_menu_config = shell_menu::load_current_user();
         Self {
             screen: Screen::Browse,
             archive_path: None,
@@ -130,6 +133,8 @@ impl AppState {
             create_inputs: Vec::new(),
             create_format: ArchiveFormat::Zip,
             auto_compress: false,
+            shell_menu_config,
+            shell_menu_saved: shell_menu_config,
             busy: false,
             task_label: None,
             spinner_step: 0,
@@ -931,6 +936,13 @@ fn top_bar(state: &AppState, dark: bool) -> El {
         .child(el().w(1.0).h(25.0).fill(p.line_strong))
         .child(nav_tab(state, dark, "nav-archive", "浏览", Screen::Browse))
         .child(nav_tab(state, dark, "nav-build", "打包", Screen::Create))
+        .child(nav_tab(
+            state,
+            dark,
+            "nav-settings",
+            "设置",
+            Screen::Settings,
+        ))
         .child(el().grow(1.0))
         .child(quiet_button(
             "open-archive-top",
@@ -1899,6 +1911,338 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .child(right)
 }
 
+fn switch_visual(key: impl Into<String>, selected: bool, dark: bool) -> El {
+    let key = key.into();
+    let p = palette(dark);
+    if selected {
+        row()
+            .key(key.clone())
+            .w(32.0)
+            .h(18.0)
+            .radius(9.0)
+            .padding(2.0)
+            .justify_end()
+            .fill(p.accent)
+            .child(el().size(14.0, 14.0).radius(7.0).fill(p.accent_text))
+    } else {
+        row()
+            .key(key)
+            .w(32.0)
+            .h(18.0)
+            .radius(9.0)
+            .padding(2.0)
+            .justify_start()
+            .fill(p.line_strong)
+            .child(el().size(14.0, 14.0).radius(7.0).fill(p.text_muted))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SettingSpec {
+    key: &'static str,
+    role: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    selected: bool,
+    enabled: bool,
+}
+
+fn setting_row<F>(spec: SettingSpec, dark: bool, on_press: F) -> El
+where
+    F: Fn(&mut AppState, &mut Tx) + 'static,
+{
+    let SettingSpec {
+        key,
+        role,
+        title,
+        detail,
+        selected,
+        enabled,
+    } = spec;
+    let p = palette(dark);
+    row()
+        .key(key)
+        .role(role)
+        .label(title)
+        .checked(selected)
+        .focusable(true)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .w_full()
+        .min_h(54.0)
+        .padding(12.0)
+        .gap(12.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if selected {
+            p.accent.alpha(0.075)
+        } else {
+            p.text.alpha(0.02)
+        })
+        .hover(p.text.alpha(0.04))
+        .press(p.text.alpha(0.07))
+        .border(
+            1.0,
+            if selected {
+                p.accent.alpha(0.32)
+            } else {
+                p.line
+            },
+        )
+        .hover_border(if selected {
+            p.accent.alpha(0.55)
+        } else {
+            p.line_strong
+        })
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
+        .motion(tok::motion::SNAPPY)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.5 })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(small_text(title, 11.6, 620.0, p.text))
+                .child(small_text(detail, 9.8, 420.0, p.text_muted)),
+        )
+        .child(switch_visual(format!("{key}-switch"), selected, dark))
+        .on_press(on_press)
+}
+
+fn apply_shell_menu_settings(state: &mut AppState, tx: &mut Tx) {
+    if !shell_menu::supported() {
+        state.message = Some(Message::error("当前系统不支持 Windows 右键菜单"));
+        return;
+    }
+    let config = state.shell_menu_config;
+    match shell_menu::apply_current_user(config) {
+        Ok(()) => {
+            state.shell_menu_saved = config;
+            state.message = Some(Message::success(if config.enabled {
+                "右键菜单配置已应用；资源管理器会读取新配置"
+            } else {
+                "右键菜单已关闭并移除"
+            }));
+        }
+        Err(error) => state.message = Some(Message::error(error)),
+    }
+    let _ = tx;
+}
+
+fn settings_view(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    let config = state.shell_menu_config;
+    let dirty = config != state.shell_menu_saved;
+    let invalid = config.enabled && !config.has_commands();
+    let visible_command_count = if config.enabled {
+        config.command_count()
+    } else {
+        0
+    };
+    let (status, status_color) = if dirty {
+        ("待应用", p.accent)
+    } else if state.shell_menu_saved.enabled {
+        ("已启用", p.success)
+    } else {
+        ("未启用", p.text_soft)
+    };
+
+    let scroll = col()
+        .key("settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(9.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(setting_row(
+            SettingSpec {
+                key: "shell-menu-enabled",
+                role: "switch",
+                title: "启用 VoidZip 右键菜单",
+                detail: "在 Windows 10/11 文件与文件夹右键菜单中显示 VoidZip 子菜单",
+                selected: config.enabled,
+                enabled: true,
+            },
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.shell_menu_config.enabled = !state.shell_menu_config.enabled;
+            },
+        ))
+        .child(small_text("子菜单命令", 10.2, 620.0, p.text_muted))
+        .child(setting_row(
+            SettingSpec {
+                key: "shell-menu-open-ui",
+                role: "checkbox",
+                title: "打开压缩界面",
+                detail: "打开 VoidZip 打包页并预填所选内容",
+                selected: config.open_interface,
+                enabled: config.enabled,
+            },
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.shell_menu_config.open_interface = !state.shell_menu_config.open_interface;
+            },
+        ))
+        .child(setting_row(
+            SettingSpec {
+                key: "shell-menu-zip",
+                role: "checkbox",
+                title: "压缩为 ZIP",
+                detail: "直接在所选位置创建标准 ZIP 压缩包",
+                selected: config.compress_zip,
+                enabled: config.enabled,
+            },
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.shell_menu_config.compress_zip = !state.shell_menu_config.compress_zip;
+            },
+        ))
+        .child(setting_row(
+            SettingSpec {
+                key: "shell-menu-7z",
+                role: "checkbox",
+                title: "压缩为 7Z",
+                detail: "直接在所选位置创建标准 7Z 压缩包",
+                selected: config.compress_7z,
+                enabled: config.enabled,
+            },
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.shell_menu_config.compress_7z = !state.shell_menu_config.compress_7z;
+            },
+        ))
+        .child(setting_row(
+            SettingSpec {
+                key: "shell-menu-min",
+                role: "checkbox",
+                title: "压缩为最小",
+                detail: "分别评估 ZIP 与 7Z 自动择优结果，保留更小的文件",
+                selected: config.compress_minimum,
+                enabled: config.enabled,
+            },
+            dark,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.shell_menu_config.compress_minimum =
+                    !state.shell_menu_config.compress_minimum;
+            },
+        ));
+
+    let left = col()
+        .key("settings-main")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(13.0)
+        .child(display_text("设置", 31.0, p.text))
+        .child(small_text(
+            "管理 Windows 资源管理器右键菜单。配置只写入当前用户，不需要管理员权限。",
+            10.8,
+            420.0,
+            p.text_soft,
+        ))
+        .child(scroll)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    text(if invalid {
+                        "至少需要启用一个子菜单命令"
+                    } else if dirty {
+                        "当前修改尚未应用"
+                    } else if !shell_menu::supported() {
+                        "当前系统不支持右键菜单集成"
+                    } else if state.shell_menu_saved.enabled {
+                        "资源管理器会读取当前配置"
+                    } else {
+                        "右键菜单当前处于关闭状态"
+                    })
+                    .font(TextStyle::new(10.4, 480.0))
+                    .color(if invalid { p.danger } else { p.text_muted })
+                    .grow(1.0)
+                    .max_lines(1)
+                    .elide_middle(),
+                )
+                .child(secondary_button(
+                    "shell-menu-open-folder",
+                    "打开应用目录",
+                    dark,
+                    !shell_menu::supported(),
+                    |state: &mut AppState, tx: &mut Tx| match shell_menu::application_directory() {
+                        Ok(path) => {
+                            if let Err(error) = tx.reveal_path(path) {
+                                state.message = Some(Message::error(error.to_string()));
+                            }
+                        }
+                        Err(error) => state.message = Some(Message::error(error)),
+                    },
+                ))
+                .child(primary_button(
+                    "shell-menu-apply",
+                    "应用配置",
+                    dark,
+                    invalid || !shell_menu::supported(),
+                    |state: &mut AppState, tx: &mut Tx| apply_shell_menu_settings(state, tx),
+                )),
+        );
+
+    let right = col()
+        .key("settings-panel")
+        .w(282.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(13.0)
+        .fill(p.panel_alt)
+        .corners([16.0, 5.0, 16.0, 5.0])
+        .border(1.0, p.line)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(heading_text("集成状态", 23.0, p.text).grow(1.0))
+                .child(badge(status, status_color, dark)),
+        )
+        .child(divider(dark))
+        .child(info_line("支持系统", "Windows 10 / 11".into(), dark, false))
+        .child(info_line("作用范围", "当前用户".into(), dark, false))
+        .child(info_line("注册位置", "HKCU".into(), dark, false))
+        .child(info_line(
+            "可见命令",
+            format!("{} / 4", visible_command_count),
+            dark,
+            visible_command_count > 0,
+        ))
+        .child(el().grow(1.0))
+        .child(
+            small_text(
+                "修改后点击“应用配置”才会写入注册表。关闭总开关会移除 VoidZip 菜单。",
+                9.8,
+                420.0,
+                p.text_muted,
+            )
+            .key("settings-note")
+            .w_full()
+            .max_lines(4),
+        );
+
+    row()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(22.0)
+        .child(left)
+        .child(right)
+}
+
 fn status_bar(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let (message, color) = if let Some(message) = &state.message {
@@ -1992,6 +2336,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             }
         }
         Screen::Create => create_view(state, dark),
+        Screen::Settings => settings_view(state, dark),
     };
     let content = col()
         .key("content-area")
@@ -2135,6 +2480,23 @@ fn app_spec() -> AppSpec<AppState> {
                 state.message = Some(Message::error(
                     "无法读取压缩包：文件已损坏或扩展名与内容不匹配",
                 ));
+            }),
+            ("settings", |state| {
+                state.screen = Screen::Settings;
+                state.shell_menu_config = shell_menu::ShellMenuConfig {
+                    enabled: true,
+                    compress_zip: false,
+                    ..shell_menu::ShellMenuConfig::default()
+                };
+                state.shell_menu_saved = shell_menu::ShellMenuConfig {
+                    enabled: true,
+                    ..shell_menu::ShellMenuConfig::default()
+                };
+            }),
+            ("settings-off", |state| {
+                state.screen = Screen::Settings;
+                state.shell_menu_config = shell_menu::ShellMenuConfig::default();
+                state.shell_menu_saved = state.shell_menu_config;
             }),
             ("create-auto", |state| {
                 state.screen = Screen::Create;
@@ -2516,6 +2878,44 @@ mod tests {
         runtime.frame(5.0 / 60.0);
         assert_within(&runtime, "empty-hero", "content-area");
         assert_within(&runtime, "drop-zone", "content-area");
+
+        runtime.update(|state, _| {
+            state.screen = Screen::Settings;
+            state.shell_menu_config = shell_menu::ShellMenuConfig {
+                enabled: true,
+                ..shell_menu::ShellMenuConfig::default()
+            };
+        });
+        runtime.frame(6.0 / 60.0);
+        assert_within(&runtime, "top-bar", "shell");
+        assert_within(&runtime, "settings-main", "content-area");
+        assert_within(&runtime, "settings-scroll", "settings-main");
+        assert_within(&runtime, "shell-menu-apply", "settings-main");
+        assert_within(&runtime, "settings-panel", "content-area");
+        assert_within(&runtime, "settings-note", "settings-panel");
+    }
+
+    #[test]
+    fn settings_page_edits_the_right_click_menu_configuration() {
+        let mut runtime = runtime();
+        runtime.update(|state, _| {
+            state.screen = Screen::Settings;
+            state.shell_menu_config.enabled = true;
+            state.shell_menu_saved = state.shell_menu_config;
+        });
+        runtime.frame(1.0 / 60.0);
+
+        let (x, y) = runtime.find("shell-menu-zip").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert!(!runtime.state.shell_menu_config.compress_zip);
+
+        let (x, y) = runtime.find("shell-menu-enabled").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0 / 60.0);
+        assert!(!runtime.state.shell_menu_config.enabled);
     }
 
     #[test]
