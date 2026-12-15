@@ -823,6 +823,7 @@ fn nav_tab(
 fn top_bar(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     row()
+        .key("top-bar")
         .w_full()
         .h(62.0)
         .items_center()
@@ -910,7 +911,7 @@ fn loading_browse(dark: bool) -> El {
     let right = col()
         .w(392.0)
         .h_full()
-        .min_h(420.0)
+        .min_h(0.0)
         .padding(22.0)
         .gap(14.0)
         .fill(p.panel)
@@ -989,6 +990,7 @@ fn meta_block(title: &'static str, detail: &'static str, dark: bool) -> El {
 fn empty_browse(dark: bool, drop_active: bool) -> El {
     let p = palette(dark);
     let left = col()
+        .key("empty-hero")
         .grow(1.0)
         .min_w(0.0)
         .justify_center()
@@ -1033,6 +1035,7 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
         );
 
     let drop_zone = col()
+        .key("drop-zone")
         .role("group")
         .label("压缩包拖放区域")
         .w(392.0)
@@ -1232,35 +1235,15 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         .unwrap_or_else(|| "—".into());
     let bar_width = ratio.map(|value| (246.0 * value.clamp(0.0, 1.0)).max(3.0) as f32);
 
-    let mut panel =
+    let mut details =
         col()
-            .w(282.0)
-            .h_full()
-            .padding(18.0)
-            .gap(13.0)
-            .fill(p.panel)
-            .corners([16.0, 5.0, 16.0, 5.0])
-            .border(1.0, p.line)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(10.0)
-                    .child(mono_text(summary.format.label(), 42.0, 800.0, p.accent).grow(1.0))
-                    .child(badge(
-                        format!("{} 项", summary.entry_count),
-                        p.text_soft,
-                        dark,
-                    )),
-            )
-            .child(
-                text(summary.file_name.clone())
-                    .font(TextStyle::new(11.5, 520.0))
-                    .color(p.text_soft)
-                    .max_lines(2)
-                    .elide_middle(),
-            )
-            .child(divider(dark))
+            .key("summary-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(9.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
             .child(info_line(
                 "文件",
                 summary.file_count.to_string(),
@@ -1284,7 +1267,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
                 summary
                     .compressed_size
                     .map(format_bytes)
-                    .unwrap_or_else(|| "NOT EXPOSED".into()),
+                    .unwrap_or_else(|| "未公开".into()),
                 dark,
                 false,
             ))
@@ -1309,36 +1292,65 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
                             },
                         ),
                     )),
-            )
-            .child(el().grow(1.0))
-            .child(
-                primary_button(
-                    "extract-quick",
-                    "快速解压",
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, _tx: &mut Tx| state.extract_beside_archive(),
-                )
-                .w_full(),
-            )
-            .child(
-                secondary_button(
-                    "extract-choose",
-                    "选择解压位置",
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, tx: &mut Tx| pick_extract_folder(state, tx),
-                )
-                .w_full(),
-            )
-            .child(micro_text("同名目录自动编号，不覆盖已有内容", p.text_muted));
+            );
 
     if summary.format == ArchiveFormat::Rar {
-        panel = panel.child(micro_text("RAR 只读", p.text_muted));
+        details = details.child(micro_text("RAR 只读", p.text_muted));
     }
-    panel
-}
 
+    col()
+        .key("summary-panel")
+        .w(282.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(13.0)
+        .fill(p.panel)
+        .corners([16.0, 5.0, 16.0, 5.0])
+        .border(1.0, p.line)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(mono_text(summary.format.label(), 42.0, 800.0, p.accent).grow(1.0))
+                .child(badge(
+                    format!("{} 项", summary.entry_count),
+                    p.text_soft,
+                    dark,
+                )),
+        )
+        .child(
+            text(summary.file_name.clone())
+                .font(TextStyle::new(11.5, 520.0))
+                .color(p.text_soft)
+                .max_lines(2)
+                .elide_middle(),
+        )
+        .child(divider(dark))
+        .child(details)
+        .child(
+            primary_button(
+                "extract-quick",
+                "快速解压",
+                dark,
+                state.busy,
+                |state: &mut AppState, _tx: &mut Tx| state.extract_beside_archive(),
+            )
+            .w_full(),
+        )
+        .child(
+            secondary_button(
+                "extract-choose",
+                "选择解压位置",
+                dark,
+                state.busy,
+                |state: &mut AppState, tx: &mut Tx| pick_extract_folder(state, tx),
+            )
+            .w_full(),
+        )
+        .child(micro_text("同名目录自动编号，不覆盖已有内容", p.text_muted))
+}
 fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
     let p = palette(dark);
     let path = state
@@ -1368,6 +1380,7 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
     }
 
     let main = col()
+        .key("archive-main")
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -1529,6 +1542,7 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
     let selected = state.auto_compress;
     let switch = if selected {
         row()
+            .key("auto-compress-switch")
             .w(32.0)
             .h(18.0)
             .radius(9.0)
@@ -1538,6 +1552,7 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
             .child(el().size(14.0, 14.0).radius(7.0).fill(p.accent_text))
     } else {
         row()
+            .key("auto-compress-switch")
             .w(32.0)
             .h(18.0)
             .radius(9.0)
@@ -1584,21 +1599,29 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
-                .child(small_text(
-                    "自动选择最高压缩率",
-                    11.2,
-                    600.0,
-                    if selected { p.accent } else { p.text },
-                ))
-                .child(small_text(
-                    "逐个试压选最小体积；较慢，ZIP 可能降低兼容性",
-                    9.6,
-                    420.0,
-                    p.text_muted,
-                )),
+                .child(
+                    small_text(
+                        "自动选择最高压缩率",
+                        11.2,
+                        600.0,
+                        if selected { p.accent } else { p.text },
+                    )
+                    .max_lines(1)
+                    .elide_middle(),
+                )
+                .child(
+                    small_text(
+                        "逐个试压选最小体积；较慢，ZIP 可能降低兼容性",
+                        9.6,
+                        420.0,
+                        p.text_muted,
+                    )
+                    .max_lines(2),
+                ),
         )
-        .child(switch)
+        .child(switch.shrink())
         .on_press(|state: &mut AppState, _tx: &mut Tx| {
             state.auto_compress = !state.auto_compress;
         })
@@ -1645,6 +1668,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
     }
 
     let left = col()
+        .key("build-main")
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -1691,6 +1715,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
         )
         .child(
             col()
+                .key("create-list-panel")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -1701,22 +1726,14 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 .child(input_list),
         );
 
-    let right = col()
-        .w(286.0)
-        .h_full()
-        .padding(18.0)
-        .gap(13.0)
-        .fill(p.panel_alt)
-        .corners([20.0, 7.0, 20.0, 7.0])
-        .border(1.0, p.line)
-        .child(heading_text("打包设置", 23.0, p.text))
-        .child(small_text(
-            "选择容器格式，然后保存到本地。",
-            10.6,
-            420.0,
-            p.text_soft,
-        ))
-        .child(el().h(4.0))
+    let settings_scroll = col()
+        .key("build-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(9.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
         .child(format_choice(
             "format-zip",
             "ZIP",
@@ -1736,23 +1753,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .child(auto_compress_toggle(state, dark))
         .child(divider(dark))
         .child(info_line(
-            "项目",
-            state.create_inputs.len().to_string(),
-            dark,
-            false,
-        ))
-        .child(info_line(
-            "策略",
-            if state.auto_compress {
-                "自动择优".into()
-            } else {
-                "标准".into()
-            },
-            dark,
-            state.auto_compress,
-        ))
-        .child(info_line(
-            "引擎",
+            "压缩",
             if state.auto_compress {
                 "自动试压".into()
             } else if zip_selected {
@@ -1761,15 +1762,44 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 "LZMA2".into()
             },
             dark,
-            false,
+            state.auto_compress,
         ))
         .child(info_line(
             "扩展名",
             format!(".{}", state.create_format.extension()),
             dark,
             true,
+        ));
+
+    let right = col()
+        .key("build-settings")
+        .w(286.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(13.0)
+        .fill(p.panel_alt)
+        .corners([20.0, 7.0, 20.0, 7.0])
+        .border(1.0, p.line)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(heading_text("打包设置", 23.0, p.text).grow(1.0))
+                .child(badge(
+                    format!("{} 项", state.create_inputs.len()),
+                    p.text_soft,
+                    dark,
+                )),
+        )
+        .child(small_text(
+            "选择格式和压缩策略，然后保存到本地。",
+            10.6,
+            420.0,
+            p.text_soft,
         ))
-        .child(el().grow(1.0))
+        .child(settings_scroll)
         .child(
             primary_button(
                 "create-confirm",
@@ -1780,8 +1810,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
             )
             .w_full(),
         )
-        .child(micro_text("后台执行，不阻塞界面", p.text_muted));
-
+        .child(micro_text("后台执行，不阻塞界面", p.text_muted).key("create-footer-note"));
     row()
         .w_full()
         .h_full()
@@ -1858,6 +1887,7 @@ fn status_bar(state: &AppState, dark: bool) -> El {
     }
 
     row()
+        .key("status-bar")
         .w_full()
         .h(27.0)
         .items_center()
@@ -1884,9 +1914,15 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         Screen::Create => create_view(state, dark),
     };
-    let content = col().w_full().grow(1.0).min_h(0.0).child(content_view);
+    let content = col()
+        .key("content-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(content_view);
 
     let mut shell = col()
+        .key("shell")
         .w_full()
         .h_full()
         .padding(18.0)
@@ -2064,6 +2100,34 @@ mod tests {
         runtime
     }
 
+    fn runtime_at(size: (f32, f32), text_scale: f32) -> rune::Runtime<AppState> {
+        use rune::Env;
+        let mut runtime = rune::Runtime::new(AppState::new(), view, size, Env::new(true, 1.0));
+        runtime.set_system_text_scale(text_scale);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn rect(runtime: &rune::Runtime<AppState>, key: &str) -> [f32; 4] {
+        runtime
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing layout key {key}"))
+            .0
+    }
+
+    fn assert_within(runtime: &rune::Runtime<AppState>, child_key: &str, parent_key: &str) {
+        let child = rect(runtime, child_key);
+        let parent = rect(runtime, parent_key);
+        let epsilon = 0.75;
+        assert!(
+            child[0] >= parent[0] - epsilon
+                && child[1] >= parent[1] - epsilon
+                && child[0] + child[2] <= parent[0] + parent[2] + epsilon
+                && child[1] + child[3] <= parent[1] + parent[3] + epsilon,
+            "{child_key} {child:?} must stay inside {parent_key} {parent:?}"
+        );
+    }
+
     #[test]
     fn redesigned_navigation_switches_workspaces() {
         let mut runtime = runtime();
@@ -2078,6 +2142,77 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
         assert_eq!(runtime.state.screen, Screen::Browse);
+    }
+
+    #[test]
+    fn minimum_window_and_large_text_have_no_fixed_element_overflow() {
+        let mut runtime = runtime_at((960.0, 640.0), 1.25);
+        runtime.update(|state, _| {
+            state.screen = Screen::Create;
+            state.create_format = ArchiveFormat::Zip;
+            state.auto_compress = true;
+            state.create_inputs = vec![
+                PathBuf::from("D:/Projects/voidzip/src"),
+                PathBuf::from("D:/Projects/voidzip/Cargo.toml"),
+                PathBuf::from("D:/Projects/voidzip/README.md"),
+            ];
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_within(&runtime, "top-bar", "shell");
+        assert_within(&runtime, "content-area", "shell");
+        assert_within(&runtime, "status-bar", "shell");
+        assert_within(&runtime, "build-main", "content-area");
+        assert_within(&runtime, "build-settings", "content-area");
+        assert_within(&runtime, "build-scroll", "build-settings");
+        assert_within(&runtime, "auto-compress", "build-scroll");
+        assert_within(&runtime, "auto-compress-switch", "auto-compress");
+        assert_within(&runtime, "create-confirm", "build-settings");
+        assert_within(&runtime, "create-footer-note", "build-settings");
+
+        runtime.update(|state, _| {
+            state.screen = Screen::Browse;
+            state.archive_path = Some(PathBuf::from("D:/Projects/voidzip-demo.zip"));
+            state.summary = Some(demo_summary());
+        });
+        runtime.frame(2.0 / 60.0);
+        assert_within(&runtime, "archive-main", "content-area");
+        assert_within(&runtime, "summary-panel", "content-area");
+        assert_within(&runtime, "summary-scroll", "summary-panel");
+        assert_within(&runtime, "extract-quick", "summary-panel");
+        assert_within(&runtime, "extract-choose", "summary-panel");
+
+        runtime.update(|state, _| {
+            state.message = Some(Message::error("无法读取压缩包"));
+        });
+        runtime.frame(3.0 / 60.0);
+        runtime.frame(3.1 / 60.0);
+        assert_within(&runtime, "error-banner", "shell");
+        assert_within(&runtime, "archive-main", "content-area");
+        assert_within(&runtime, "summary-panel", "content-area");
+        assert_within(&runtime, "summary-scroll", "summary-panel");
+        assert_within(&runtime, "extract-quick", "summary-panel");
+        assert_within(&runtime, "extract-choose", "summary-panel");
+
+        runtime.update(|state, _| {
+            state.archive_path = None;
+            state.summary = None;
+            state.message = None;
+            state.busy = true;
+            state.task_label = Some("正在读取压缩包".into());
+        });
+        for step in 0..10 {
+            runtime.frame((4.0 + step as f64 * 0.1) / 60.0);
+        }
+        assert_within(&runtime, "loading-state", "content-area");
+
+        runtime.update(|state, _| {
+            state.busy = false;
+            state.task_label = None;
+        });
+        runtime.frame(5.0 / 60.0);
+        assert_within(&runtime, "empty-hero", "content-area");
+        assert_within(&runtime, "drop-zone", "content-area");
     }
 
     #[test]

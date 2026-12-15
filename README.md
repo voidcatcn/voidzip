@@ -49,7 +49,10 @@ Rune 固定在 `dev` 提交 `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`，并通�
 ```powershell
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
+cargo test --bin voidzip minimum_window_and_large_text_have_no_fixed_element_overflow
 ```
+
+每次修改界面后必须运行最小窗口 + 125% 文本溢出门禁；该测试覆盖空态、归档、打包、加载和错误状态。
 
 测试覆盖：
 
