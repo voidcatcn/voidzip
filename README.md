@@ -65,7 +65,7 @@ cargo run -- --snap artifacts/archive.png --scene archive
 cargo run -- --snap artifacts/create.png --scene create
 ```
 
-可用场景：`empty`、`archive`、`create`、`busy`。
+可用场景：`empty`、`archive`、`create`、`busy`、`loading`、`error`、`create-long`。
 
 ## 结构
 
