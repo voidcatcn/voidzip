@@ -9,18 +9,48 @@ VoidZip 是一个使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构�
 | ZIP | 支持 | 支持 | 支持 | [`zip`](https://crates.io/crates/zip) |
 | 7Z | 支持 | 支持 | 支持 | [`sevenz-rust2`](https://crates.io/crates/sevenz-rust2) |
 | RAR | 支持 | 支持 | 暂不支持 | [`unrar`](https://crates.io/crates/unrar) |
-| VZ | 规划中 | 规划中 | 规划中 | 自研格式，后续实现 |
+| VZ | 支持 | 支持 | 支持 | 自研 VZ v1 原生后端 |
 
-RAR 只读是后端能力限制：`unrar` 不提供 RAR 创建接口。VZ 尚未写入伪实现，当前界面仅展示路线图状态。
+RAR 只读是后端能力限制：`unrar` 不提供 RAR 创建接口。
 
-## 已实现
+## VZ v1 独有格式
 
-- 原生文件选择器：打开 ZIP / 7Z / RAR，选择文件或文件夹创建归档。
-- 可选自动择优：实际试压候选算法并选择最小归档；默认使用兼容的 DEFLATE / LZMA2，自动模式更慢，ZIP 极端算法可能降低第三方兼容性。
+VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](docs/VZ_FORMAT.md)。
+
+- **块级多算法**：启用块后可按 `block_size_mib` 切块；开启逐块自动选码时，对每块实际试压 Zstd、LZMA、LZMA2、DEFLATE、Brotli、LZ4、Snappy 与 PPMd，保留最小结果。若压缩结果没有变小，则回退为未过滤的 Stored 块。
+- **3-bit 算法表**：每个块固定 3 bit 算法编码，按 LSB-first 紧密打包为 `ceil(block_count * 3 / 8)` 字节；Stored 使用独立块标志位，不占用算法槽。
+- **打包压缩算法**：默认 Zstd。关闭块、关闭逐块自动选码或写入 Stored 块的算法记录时使用该算法。
+- **自动选块大小**：新建 VZ 页的块大小行提供“自动”按钮（无障碍标签“自动选块大小”）。后台对 1/2/4/8/…/4096 MiB 候选真实生成完整候选归档并比较最终字节数，因此压缩收益、3-bit 算法表、块记录与索引开销都计入结果。
+- **固实数据**：文件可先按扩展名排序（默认开启），再按 `solid_data_size_mib` 聚合固实组；启用块时在固实组内部按 `block_size_mib` 切块。
+- **资源控制**：支持压缩等级 0-9、字典大小、CPU 线程数与内存预算；多个块并行压缩，单块 Zstd/LZMA2 候选可使用多线程编码器，worker 数受内存预算约束。
+- **算法专属参数**：LZMA/LZMA2 提供 `lc`/`lp`/`pb` 与 BT4/HC4 匹配器（Binary Tree 4-byte 默认开启）；Zstd 窗口对数、Brotli 窗口对数与 PPMd 阶数可调；DEFLATE 使用压缩等级，LZ4/Snappy 使用内置高速策略。
+- **高级过滤器**：BCJ2（检测到 PE/ELF/Mach-O 等可执行文件时默认尝试）、Delta（检测到音频/视频时默认尝试）与按扩展名排序均默认开启。组合顺序固定为 Delta → BCJ2，逆变换为 BCJ2 → Delta；只有过滤后压缩更小时才采用。
+- **设置持久化**：设置页包含“右键菜单”与“VZ 格式”两个分区。VZ 配置保存为当前用户 JSON（Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`），并用于新建 VZ 与右键“压缩为最小”。
+- **安全读取**：校验文件头/索引/载荷 CRC 与每块存储和原始 CRC32；严格检查偏移、大小、3-bit 表长度、保留位、路径穿越、重复路径与平台大小写冲突；输出长度必须与声明一致。
+
+### 压缩库选择
+
+优先采用高性能 Rust 实现；对性能与成熟度关键、且已有广泛验证原生实现的 Zstd 使用官方原生 C 库：
+
+| 算法 | 实现 |
+| --- | --- |
+| Zstd | `zstd` / `zstd-sys`（原生 zstd C 库，启用 `zstdmt`） |
+| LZMA / LZMA2 | `lzma-rust2`（Rust，BT4/HC4、多线程 LZMA2） |
+| DEFLATE | `flate2` + `zlib-rs`（Rust 后端） |
+| Brotli | `brotli`（Rust） |
+| LZ4 | `lz4_flex`（Rust，默认安全编解码） |
+| Snappy | `snap`（Rust） |
+| PPMd | `ppmd-rust`（Rust，`#![forbid(unsafe_code)]`） |
+| CRC32 | `crc32fast`（Rust，SIMD 加速） |
+
+## 通用能力
+
+- 原生文件选择器：打开 ZIP / 7Z / RAR / VZ，选择文件或文件夹创建归档。
+- ZIP/7Z 可选自动择优：实际试压候选算法并选择最小归档；默认使用兼容的 DEFLATE / LZMA2，自动模式更慢，ZIP 极端算法可能降低第三方兼容性。
 - 拖放：单个受支持归档会直接打开；其他文件或文件夹会进入新建压缩包流程。
-- 后台压缩与解压：界面保持可交互，完成后通过通道唤醒 Rune 状态循环。
-- 归档条目浏览：路径、原始大小、压缩大小、压缩率、加密状态。
-- 安全解压：ZIP 使用封闭路径校验，7Z 使用后端安全路径拼接，RAR 使用后端的基目录解压接口。
+- 后台压缩、解压与 VZ 自动块大小计算：界面保持可交互，完成后通过通道唤醒 Rune 状态循环。
+- 归档条目浏览：路径、原始大小、压缩大小、压缩率、加密状态；VZ 显示原生容器标记。
+- 安全解压：ZIP 使用封闭路径校验，7Z 使用后端安全路径拼接，RAR 使用后端的基目录解压接口，VZ 使用自研路径与 CRC 校验。
 - 解压目录自动避让：默认生成 `<归档名>`，已存在时生成 `<归档名> (2)`，不会静默覆盖已有目录。
 - 重名顶层项目自动去重：例如 `same.txt` 与 `same (2).txt`。
 - 中文界面、冷灰与琥珀视觉系统、顶部工作台导航、归档检查器、无头场景和基础可访问性语义。
@@ -46,14 +76,14 @@ Windows 10- 的经典菜单与 Windows 11 的 Explorer Command 菜单共用原�
 powershell -ExecutionPolicy Bypass -File scripts/install-shell-menu.ps1
 ```
 
-也可以在应用顶部进入 **设置** 页管理右键菜单：总开关、四个子命令显示开关、“应用配置”和“打开应用目录”都在应用内完成，不需要手工编辑注册表。
+也可以在应用顶部进入 **设置 → 右键菜单** 管理总开关、四个子命令显示开关、“应用配置”和“打开应用目录”。应用设置同时提供 **VZ 格式** 分区管理全部 VZ 参数，不需要手工编辑注册表或 JSON。
 
 启用后，在资源管理器中选中一个或多个文件/文件夹并右键，会出现 **VoidZip** 子菜单：
 
 - **打开压缩界面**：打开打包页并预填所选项目。
 - **压缩为 ZIP**：在所选位置创建标准 ZIP。
 - **压缩为 7Z**：在所选位置创建标准 7Z。
-- **压缩为最小**：分别试压 ZIP 与 7Z 的自动择优结果，保留更小的文件。
+- **压缩为最小**：分别试压 ZIP、7Z 与 VZ 的自动择优结果，保留更小的文件；VZ 候选使用已保存的 VZ 配置。
 
 自动生成的压缩包遇到同名文件时会追加 ` (2)`，不会覆盖已有归档。应用和脚本都只写入当前用户配置，不修改系统级注册表，也不需要管理员权限。
 
@@ -65,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File scripts/uninstall-shell-menu.ps1
 
 如果菜单没有立即出现，重新打开资源管理器窗口即可。`voidzip.exe` 与 `voidzip_shell.dll` 必须保持在同一个目录。
 
-Rune 固定在 `dev` 提交 `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`，并通过根 `Cargo.toml` 中同版本的 `[patch.crates-io]` 锁定对应分支依赖。
+Rune 固定在提交 `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`，并通过根 `Cargo.toml` 中同版本的 `[patch.crates-io]` 锁定对应分支依赖。
 
 ### Windows 链接说明
 
@@ -79,52 +109,59 @@ cargo clippy --all-targets -- -D warnings
 cargo test --bin voidzip minimum_window_and_large_text_have_no_fixed_element_overflow
 ```
 
-每次修改界面后必须运行最小窗口 + 125% 文本溢出门禁；该测试覆盖空态、归档、打包、加载和错误状态。
+每次修改界面后必须运行最小窗口 + 125% 文本溢出门禁；该测试覆盖空态、归档、打包、ZIP 自动模式、VZ 打包、加载、错误、右键设置与 VZ 设置页。另外已使用 Rune 无头渲染检查 `1180×780` 与 `960×640 + 125%` 的 `create-vz`、`settings-vz` 截图。
 
 测试覆盖：
 
-- ZIP、7z 创建、列目录、解压往返。
+- ZIP、7Z 创建、列目录、解压往返。
+- VZ 统一 API 创建/列目录/解压往返、8 种算法逐一往返、BCJ2/Delta/组合过滤往返、3-bit 算法表跨字节与填充位校验、固实分组与扩展名排序、块禁用时自定义 LZMA2、自动块大小结果、路径穿越与损坏拒绝。
 - RAR 实际测试归档的列目录和解压。
 - ZIP 路径穿越拦截。
-- 同名顶层项目去重。
-- 解压目录避让和扩展名规范化。
+- 同名顶层项目去重、解压目录避让和扩展名规范化。
+- 右键菜单任务构造、设置页交互保存与 VZ 配置 JSON 往返。
 
 Rune 无头渲染：
 
 ```powershell
 cargo run -- --snap artifacts/archive.png --scene archive
 cargo run -- --snap artifacts/create.png --scene create
+cargo run -- --snap artifacts/create-vz.png --scene create-vz
+cargo run -- --snap artifacts/settings-vz.png --scene settings-vz
 ```
 
-可用场景：`empty`、`archive`、`create`、`create-auto`、`settings`、`settings-off`、`busy`、`loading`、`error`、`create-long`。
+可用场景：`empty`、`archive`、`create`、`create-auto`、`create-vz`、`create-long`、`settings`、`settings-off`、`settings-vz`、`busy`、`loading`、`error`。
 
 ## 结构
 
 ```text
 src/
-  archive.rs          # 格式识别、统一归档 API、输入遍历与安全测试
-  archive/zip.rs      # ZIP 后端
-  archive/sevenz.rs   # 7Z 后端
-  archive/rar.rs      # RAR 只读后端
-  shell_menu.rs       # Windows HKCU 右键菜单注册/移除
-  main.rs             # Rune 应用、文件对话框、后台任务和界面
-  lib.rs              # 可测试归档库入口
-windows/shell/        # 独立 Rust IExplorerCommand Shell 扩展
-scripts/              # 右键菜单启用/移除脚本
+  archive.rs             # 格式识别、统一归档 API、输入遍历与回归测试
+  archive/zip.rs         # ZIP 后端
+  archive/sevenz.rs      # 7Z 后端
+  archive/rar.rs         # RAR 只读后端
+  archive/vz/
+    mod.rs               # VZ 创建/读取/解压、并行压缩与自动块大小
+    options.rs           # 公开 VZ 配置、算法枚举与预设
+    format.rs            # 文件头、索引、3-bit 表、CRC 与安全校验
+    codec.rs             # 8 种块算法适配器与往返测试
+    filter.rs            # BCJ2、Delta 与文件类型检测
+    planner.rs           # 扩展名排序、固实分组与块规划
+  app_settings.rs        # 当前用户 VZ 配置加载与原子保存
+  shell_menu.rs          # Windows HKCU 右键菜单注册/移除
+  main.rs                # Rune 应用、文件对话框、后台任务和界面
+  lib.rs                 # 可测试归档库入口
+docs/VZ_FORMAT.md        # VZ v1 二进制格式规范
+windows/shell/           # 独立 Rust IExplorerCommand Shell 扩展
+scripts/                 # 右键菜单启用/移除脚本
 ```
 
-设计原则：UI 只依赖 `voidzip::archive` 的格式中立接口；后端细节留在各自模块。这样后续加入 VZ 时无需把格式特例散落到界面层。
-
-## VZ 后续方向
-
-1. 定义容器头、版本、能力位、条目表和校验和。
-2. 支持流式写入、增量索引、分卷与恢复记录。
-3. 保持统一解压 API，并加入 VZ 专属完整性检查。
-4. 在格式稳定后再决定压缩算法与加密方案，避免提前固化未验证的设计。
+设计原则：UI 只依赖 `voidzip::archive` 的格式中立接口；格式细节留在各自模块。VZ 的设置、规划、编解码、过滤与容器校验分模块维护。
 
 ## 已知限制
 
 - 暂未实现密码输入框，加密归档会由后端返回错误。
+- VZ v1 暂不包含加密、分卷、恢复记录或归档内可编辑；设计始终拒绝未知标志和无效保留位，便于未来扩展。
 - 暂未实现归档内编辑、单条选择解压和精确进度百分比。
 - 符号链接在创建与解压时会被明确拒绝，避免路径逃逸。
+- 解压在 Windows/macOS 会额外拒绝仅大小写不同的路径条目，避免覆盖。
 - Rune 预发布文本栈会对中日韩文本输出 ICU 分词模型告警；字形和布局正常，属于上游日志问题。

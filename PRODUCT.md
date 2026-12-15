@@ -16,15 +16,13 @@ adaptive
 
 ## Product Purpose
 
-VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户在本地统一浏览、创建和解压常见归档格式，并将文件处理保持在设备上。
+VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户在本地统一浏览、创建和解压常见归档格式，并通过自研 VZ 格式提供块级多算法压缩能力，所有文件处理都保持在设备上。
 
-成功意味着用户无需切换多个工具，就能可靠完成 ZIP、7Z 与 RAR 的核心归档任务，同时清楚理解每种格式的支持边界。
+成功意味着用户无需切换多个工具，就能可靠完成 ZIP、7Z、RAR 与 VZ 的核心归档任务，同时清楚理解各格式边界与 VZ 的压缩策略。
 
 ## Positioning
 
-[推断] 本地优先的多格式统一归档工具，未来通过自研 VZ 格式形成长期差异化。
-
-当前差异化证据来自统一归档接口、原生 Rune 界面、本地后台任务，以及明确规划的 VZ 格式；性能领先、极致轻量或特定垂直行业等定位尚未确认。
+本地优先的多格式统一归档工具，并通过自研 VZ v1 形成差异化：块级算法自动择优、逐块 3-bit 算法记录、固实分组、可逆 BCJ2/Delta 预处理，以及可验证的自动块大小选择。
 
 ## Operating Context
 
@@ -33,55 +31,71 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 - 文件不经过云端服务。
 - 当前界面语言为简体中文。
 - Rune 提供 Windows、macOS、Linux 等平台能力；首发平台优先级尚未确认。
+- VZ 设置保存于当前用户 JSON：Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`，其他平台使用各自用户配置目录。
 
 ## Capabilities and Constraints
 
 已确认能力：
 
-- ZIP：浏览、解压、创建。
-- 7Z：浏览、解压、创建，使用 sevenz-rust2。
-- RAR：浏览、解压，使用 unrar；因后端限制不能创建。
-- VZ：规划中的自研格式，当前没有伪实现。
+- ZIP：浏览、解压、创建，使用 `zip`。
+- 7Z：浏览、解压、创建，使用 `sevenz-rust2`。
+- RAR：浏览、解压，使用 `unrar`；因后端限制不能创建。
+- VZ v1：浏览、解压、创建，自研容器，格式规范见 `docs/VZ_FORMAT.md`。
+  - 支持启用块、块大小（MiB）、逐块自动选择最高压缩率、打包压缩算法（默认 Zstd）。
+  - 8 种块算法：Zstd、LZMA、LZMA2、DEFLATE、Brotli、LZ4、Snappy、PPMd；每块算法编码恰好 3 bit，LSB-first 打包；Stored 使用独立块标志位。
+  - “自动”块大小按钮在后台比较候选完整归档体积，包含压缩收益、3-bit 算法表、块/条目索引与文件头开销。
+  - 支持压缩等级、字典大小、固实数据大小、CPU 线程数、内存预算；worker 并发受线程与内存共同约束。
+  - 算法参数：LZMA/LZMA2 `lc`/`lp`/`pb` 与 BT4/HC4、Zstd 窗口对数、Brotli 窗口对数、PPMd 阶数；DEFLATE 使用压缩等级，LZ4/Snappy 使用高速内置策略。
+  - 高级选项：BCJ2 自动尝试（可执行文件检测）、Delta 自动尝试（音视频检测）、按扩展名排序、Binary Tree 4-byte，默认开启。
+  - 过滤链固定为 Delta → BCJ2，逆变换固定为 BCJ2 → Delta；只有过滤压缩后更小时才采用，否则回退为 Stored。
+  - 读取校验文件头/索引/载荷/块 CRC32、3-bit 表填充位、连续偏移、大小上限、路径穿越与重复路径；输出长度精确校验。
+  - 性能库策略：Zstd 使用经过广泛验证的原生 C 库，LZMA/LZMA2、Brotli、LZ4、Snappy、PPMd 与 zlib-rs DEFLATE 使用高性能 Rust 实现。
 - 原生文件选择器、拖放、后台压缩/解压。
-- 可选自动择优：实际试压当前格式的候选算法并选择最小归档；默认仍使用 DEFLATE/LZMA2。
+- 可选自动择优：实际试压当前格式的候选算法并选择最小归档；默认仍使用 DEFLATE/LZMA2，自动模式更慢。
 - 解压目录自动避让同名目录，不静默覆盖。
-- ZIP 路径穿越校验，7Z/RAR 使用安全路径处理，符号链接当前拒绝。
+- ZIP 路径穿越校验，7Z/RAR 使用安全路径处理，VZ 使用自研路径与大小写冲突校验；符号链接当前拒绝。
 - 重名顶层项目自动去重。
 - 快捷键：Ctrl/Command + O 打开归档，Ctrl/Command + N 新建。
-- Windows 资源管理器右键菜单：应用内设置页可管理总开关与四项子命令（打开压缩界面、压缩为 ZIP、压缩为 7Z、压缩为最小），配置使用 HKCU 注册的 IExplorerCommand。
+- Windows 资源管理器右键菜单：应用内设置页可管理总开关与四项子命令（打开压缩界面、压缩为 ZIP、压缩为 7Z、压缩为最小），使用当前用户 HKCU 的 IExplorerCommand；“压缩为最小”比较 ZIP、7Z、VZ 并让 VZ 使用已保存配置。
+- 设置页分区：“右键菜单”和“VZ 格式”。界面在 960×640 + 125% 文本缩放下保持无固定元素溢出。
 
 开放决策：
 
-- VZ 的容器结构、压缩算法、加密、分卷和恢复记录。
+- VZ 的加密、分卷、恢复记录与归档内编辑。
 - 密码输入与加密归档工作流。
-- 归档内编辑、单文件选择性解压和精确进度展示。
+- 单文件选择性解压和精确进度展示。
 - 首发操作系统与移动端适配范围。
+- 是否在资源管理器右键菜单增加单独的“压缩为 VZ”命令（当前通过新建页选择 VZ）。
 
 ## Brand Commitments
 
 - 产品名：VoidZip。
 - 本地处理、不上传文件是已表达的产品承诺。
 - 界面使用简体中文。
-- 不把尚未实现的 VZ 能力描述为可用功能。
+- 只把已经实现并经过测试的 VZ 能力描述为可用功能。
 
 ## Evidence on Hand
 
-- README.md：能力矩阵、运行方式、架构、测试与已知限制。
-- src/archive.rs：格式识别、统一归档 API、安全路径策略和输入遍历。
-- src/archive/zip.rs、sevenz.rs、rar.rs：后端能力事实。
-- src/main.rs：Rune UI、文件对话框、后台任务和界面文案。
+- README.md：能力矩阵、运行方式、验证命令、场景与结构。
+- docs/VZ_FORMAT.md：VZ v1 文件头、索引、3-bit 算法表、块记录、过滤器、压缩策略与安全规范。
+- src/archive/vz/：VZ 选项、格式、编解码、过滤器、规划与创建/解压实现及测试。
+- src/app_settings.rs：当前用户 VZ 配置持久化。
+- src/archive.rs、archive/zip.rs、archive/sevenz.rs、archive/rar.rs：格式识别、统一归档 API 与各后端能力事实。
+- src/main.rs：Rune UI、文件对话框、后台任务、设置页与界面测试。
+- windows/shell、scripts/：Windows 右键菜单扩展与启用/移除脚本。
 - tests/fixtures/version.rar：RAR 实际回归测试归档。
-- artifacts/aligned-empty.png、aligned-archive.png、aligned-create.png：当前界面渲染证据。
+- artifacts/create-vz.png、artifacts/create-vz-min.png、artifacts/settings-vz.png、artifacts/settings-vz-min.png：标准与最小窗口 + 125% 文本缩放的 VZ 界面渲染证据。
 - 没有已确认的用户访谈、真实用户测试、外部品牌资产或市场声明。
 
 ## Product Principles
 
 1. 本地优先：归档内容默认留在用户设备上。
-2. 默认安全：不可信归档的路径和符号链接必须明确校验。
+2. 默认安全：不可信归档的路径、大小与校验和必须明确校验；符号链接拒绝。
 3. 格式统一：用户面对一致的工作流，格式差异只在必要处披露。
-4. 边界透明：只读、未实现和受限能力必须直接说明。
-5. 后台完成任务：长耗时压缩或解压不应冻结界面。
+4. 边界透明：只读、未实现和受限能力必须直接说明；VZ 回退为 Stored 时不伪装成已压缩。
+5. 后台完成任务：长耗时压缩、解压和自动块大小比较不应冻结界面。
+6. 可解释压缩：每次自动选择都基于实际输出大小；算法表字节与资源预算在界面中可见。
 
 ## Accessibility & Inclusion
 
-正式的 WCAG 或平台无障碍标准尚未确认。当前实现已有键盘焦点、焦点环、基础可访问性语义和无头交互测试；后续界面变更应保留这些能力，并继续支持键盘操作与清晰状态反馈。
+正式的 WCAG 或平台无障碍标准尚未确认。当前实现已有键盘焦点、焦点环、基础可访问性语义、明确按钮标签（如“自动选块大小”）和无头交互测试；后续界面变更应保留这些能力，并继续支持键盘操作与清晰状态反馈。

@@ -92,7 +92,7 @@ impl MenuAction {
             Self::OpenInterface => "打开 VoidZip 并预填所选内容",
             Self::CompressZip => "在当前位置创建 ZIP 压缩包",
             Self::CompressSevenZ => "在当前位置创建 7Z 压缩包",
-            Self::CompressMinimum => "比较 ZIP 与 7Z，保留体积更小的压缩包",
+            Self::CompressMinimum => "比较 ZIP、7Z 与 VZ，保留体积更小的压缩包",
         }
     }
 
