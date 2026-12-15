@@ -76,7 +76,7 @@ pub(super) fn create_archive(
             write_sevenz_archive(&entries, destination, None)?;
             Ok(CreateDetails {
                 entry_count: entries.len(),
-                algorithm: "LZMA2",
+                algorithm: "LZMA2".into(),
             })
         }
         CompressionPolicy::AutoBest => create_best_archive(&entries, destination),
@@ -113,7 +113,7 @@ fn create_best_archive(entries: &[InputEntry], destination: &Path) -> Result<Cre
     std::fs::copy(best_path, destination)?;
     Ok(CreateDetails {
         entry_count: entries.len(),
-        algorithm,
+        algorithm: algorithm.to_owned(),
     })
 }
 

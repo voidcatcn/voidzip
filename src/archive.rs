@@ -1,12 +1,19 @@
 //! VoidZip's archive engine.
 //!
 //! The UI only depends on this module's small format-neutral API. Keeping the
-//! backend dispatch here makes tests independent of Rune and leaves room for the
-//! future VZ format without coupling it to window code.
+//! backend dispatch here makes tests independent of Rune and keeps each format
+//! implementation isolated from window code.
 
 mod rar;
 mod sevenz;
+mod vz;
 mod zip;
+
+pub use vz::{
+    ArchiveCodec, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, DELTA_DISTANCE_PRESETS,
+    DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS, THREAD_PRESETS,
+    VzBlockSizeRecommendation, VzOptions, ZSTD_WINDOW_LOG_PRESETS,
+};
 
 use std::fs::File;
 use std::io::Read;
@@ -15,13 +22,14 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
 
-pub const SUPPORTED_OPEN_EXTENSIONS: &[&str] = &["zip", "7z", "rar"];
+pub const SUPPORTED_OPEN_EXTENSIONS: &[&str] = &["zip", "7z", "rar", "vz"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
     SevenZ,
     Rar,
+    Vz,
 }
 
 impl ArchiveFormat {
@@ -30,6 +38,7 @@ impl ArchiveFormat {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
             Self::Rar => "rar",
+            Self::Vz => "vz",
         }
     }
 
@@ -38,11 +47,12 @@ impl ArchiveFormat {
             Self::Zip => "ZIP",
             Self::SevenZ => "7Z",
             Self::Rar => "RAR",
+            Self::Vz => "VZ",
         }
     }
 
     pub const fn can_create(self) -> bool {
-        matches!(self, Self::Zip | Self::SevenZ)
+        matches!(self, Self::Zip | Self::SevenZ | Self::Vz)
     }
 }
 
@@ -62,7 +72,7 @@ pub struct CreateReport {
 
 pub(super) struct CreateDetails {
     pub entry_count: usize,
-    pub algorithm: &'static str,
+    pub algorithm: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +134,8 @@ pub enum ArchiveError {
     SevenZ(#[from] sevenz_rust2::Error),
     #[error("RAR 操作失败：{0}")]
     Rar(#[from] unrar::error::UnrarError),
+    #[error("VZ 操作失败：{0}")]
+    Vz(String),
     #[error("文件操作失败：{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -140,6 +152,9 @@ pub fn detect_format(path: impl AsRef<Path>) -> Result<ArchiveFormat> {
     let read = File::open(path)?.read(&mut signature)?;
     let bytes = &signature[..read];
 
+    if bytes.starts_with(b"VOIDZIP\0") {
+        return Ok(ArchiveFormat::Vz);
+    }
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         return Ok(ArchiveFormat::Zip);
     }
@@ -159,6 +174,7 @@ pub fn detect_format(path: impl AsRef<Path>) -> Result<ArchiveFormat> {
         Some("zip") => Ok(ArchiveFormat::Zip),
         Some("7z") => Ok(ArchiveFormat::SevenZ),
         Some("rar") => Ok(ArchiveFormat::Rar),
+        Some("vz") => Ok(ArchiveFormat::Vz),
         Some(extension) => Err(ArchiveError::UnsupportedFormat(extension.to_owned())),
         None => Err(ArchiveError::Unrecognized(path.to_owned())),
     }
@@ -175,6 +191,7 @@ pub fn open_archive(path: impl AsRef<Path>) -> Result<ArchiveSummary> {
         ArchiveFormat::Zip => zip::read_archive(path)?,
         ArchiveFormat::SevenZ => sevenz::read_archive(path)?,
         ArchiveFormat::Rar => rar::read_archive(path)?,
+        ArchiveFormat::Vz => vz::read_archive(path)?,
     };
     summary.archive_size = path.metadata()?.len();
     Ok(summary)
@@ -201,6 +218,7 @@ pub fn create_archive_with_policy(
     let details = match format {
         ArchiveFormat::Zip => zip::create_archive(inputs, destination, policy)?,
         ArchiveFormat::SevenZ => sevenz::create_archive(inputs, destination, policy)?,
+        ArchiveFormat::Vz => vz::create_archive(inputs, destination, &VzOptions::default())?,
         ArchiveFormat::Rar => {
             return Err(ArchiveError::Message(
                 "unrar 仅支持读取和解压，当前不能创建 RAR".into(),
@@ -209,9 +227,36 @@ pub fn create_archive_with_policy(
     };
     Ok(CreateReport {
         entry_count: details.entry_count,
-        algorithm: details.algorithm.to_owned(),
+        algorithm: details.algorithm,
         archive_size: destination.metadata()?.len(),
     })
+}
+
+pub fn create_vz_archive(
+    inputs: &[PathBuf],
+    destination: impl AsRef<Path>,
+    options: &VzOptions,
+) -> Result<CreateReport> {
+    if inputs.is_empty() {
+        return Err(ArchiveError::Message("请至少选择一个文件或文件夹".into()));
+    }
+    let destination = destination.as_ref();
+    let details = vz::create_archive(inputs, destination, options)?;
+    Ok(CreateReport {
+        entry_count: details.entry_count,
+        algorithm: details.algorithm,
+        archive_size: destination.metadata()?.len(),
+    })
+}
+
+pub fn recommend_vz_block_size(
+    inputs: &[PathBuf],
+    options: &VzOptions,
+) -> Result<VzBlockSizeRecommendation> {
+    if inputs.is_empty() {
+        return Err(ArchiveError::Message("请先添加要压缩的文件或文件夹".into()));
+    }
+    vz::recommend_block_size(inputs, options)
 }
 
 pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
@@ -222,6 +267,7 @@ pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) ->
         ArchiveFormat::Zip => zip::extract_archive(path, destination),
         ArchiveFormat::SevenZ => sevenz::extract_archive(path, destination),
         ArchiveFormat::Rar => rar::extract_archive(path, destination),
+        ArchiveFormat::Vz => vz::extract_archive(path, destination),
     }
 }
 
@@ -506,6 +552,47 @@ mod tests {
         assert!(open_archive(&auto_path).is_ok());
     }
 
+    #[test]
+    fn vz_create_with_options_lists_and_extracts_round_trip() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("hello.txt"), b"hello from VZ").unwrap();
+        std::fs::write(source.join("nested/data.bin"), vec![9_u8; 4096]).unwrap();
+
+        let archive = temp.path().join("custom.vz");
+        let options = VzOptions {
+            block_enabled: false,
+            archive_codec: ArchiveCodec::Lzma2,
+            dictionary_size_mib: 1,
+            solid_data_size_mib: 1,
+            compression_level: 3,
+            ..VzOptions::default()
+        };
+        let report = create_vz_archive(std::slice::from_ref(&source), &archive, &options).unwrap();
+        assert!(report.algorithm.contains("VZ"));
+        assert_eq!(detect_format(&archive).unwrap(), ArchiveFormat::Vz);
+
+        let summary = open_archive(&archive).unwrap();
+        assert_eq!(summary.format, ArchiveFormat::Vz);
+        assert!(
+            summary
+                .entries
+                .iter()
+                .any(|entry| entry.path == "source/hello.txt")
+        );
+
+        let output = temp.path().join("vz-output");
+        extract_archive(&archive, &output).unwrap();
+        assert_eq!(
+            std::fs::read(output.join("source/hello.txt")).unwrap(),
+            b"hello from VZ"
+        );
+        assert_eq!(
+            std::fs::read(output.join("source/nested/data.bin")).unwrap(),
+            vec![9_u8; 4096]
+        );
+    }
     #[test]
     fn rar_fixture_lists_and_extracts() {
         let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/version.rar");
