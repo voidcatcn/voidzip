@@ -117,6 +117,7 @@ struct AppState {
     events_tx: Sender<TaskEvent>,
     events_rx: Receiver<TaskEvent>,
     waker: Option<Waker>,
+    pending_task: Option<Task>,
 }
 
 impl AppState {
@@ -138,6 +139,7 @@ impl AppState {
             events_tx,
             events_rx,
             waker: None,
+            pending_task: None,
         }
     }
 
@@ -282,6 +284,11 @@ enum Task {
         archive: PathBuf,
         destination: PathBuf,
     },
+    CreateMinimum {
+        inputs: Vec<PathBuf>,
+        parent: PathBuf,
+        base_name: String,
+    },
 }
 
 impl Task {
@@ -290,6 +297,7 @@ impl Task {
             Self::Open(_) => "正在读取压缩包",
             Self::Create { .. } => "正在创建压缩包",
             Self::Extract { .. } => "正在解压文件",
+            Self::CreateMinimum { .. } => "正在比较 ZIP 与 7Z 体积",
         }
     }
 }
@@ -322,11 +330,79 @@ fn run_task(task: Task) -> Result<TaskOutcome, String> {
             extract_archive(&archive, &destination).map_err(|error| error.to_string())?;
             Ok(TaskOutcome::Extracted { path: destination })
         }
+        Task::CreateMinimum {
+            inputs,
+            parent,
+            base_name,
+        } => create_minimum_archive(&inputs, &parent, &base_name),
     }
+}
+
+fn create_minimum_archive(
+    inputs: &[PathBuf],
+    parent: &Path,
+    base_name: &str,
+) -> Result<TaskOutcome, String> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix(".voidzip-min-")
+        .tempdir_in(parent)
+        .map_err(|error| error.to_string())?;
+    let zip_path = temp_dir.path().join("candidate.zip");
+    let sevenz_path = temp_dir.path().join("candidate.7z");
+    let zip_result = create_archive_with_policy(
+        ArchiveFormat::Zip,
+        inputs,
+        &zip_path,
+        CompressionPolicy::AutoBest,
+    );
+    let sevenz_result = create_archive_with_policy(
+        ArchiveFormat::SevenZ,
+        inputs,
+        &sevenz_path,
+        CompressionPolicy::AutoBest,
+    );
+
+    let mut candidates: Vec<(ArchiveFormat, &Path, String, u64)> = Vec::new();
+    if let Ok(report) = zip_result
+        && let Ok(metadata) = zip_path.metadata()
+    {
+        candidates.push((
+            ArchiveFormat::Zip,
+            &zip_path,
+            report.algorithm,
+            metadata.len(),
+        ));
+    }
+    if let Ok(report) = sevenz_result
+        && let Ok(metadata) = sevenz_path.metadata()
+    {
+        candidates.push((
+            ArchiveFormat::SevenZ,
+            &sevenz_path,
+            report.algorithm,
+            metadata.len(),
+        ));
+    }
+
+    let (format, source, algorithm, _) = candidates
+        .into_iter()
+        .min_by_key(|(_, _, _, size)| *size)
+        .ok_or_else(|| "ZIP 与 7Z 均无法完成压缩".to_owned())?;
+    let destination = unique_archive_path(parent, base_name, format);
+    std::fs::copy(source, &destination).map_err(|error| error.to_string())?;
+    let summary = open_archive(&destination).map_err(|error| error.to_string())?;
+    Ok(TaskOutcome::Created {
+        path: destination,
+        summary,
+        algorithm: format!("{} · {}", format.label(), algorithm),
+    })
 }
 
 fn setup(state: &mut AppState, waker: Waker) {
     state.waker = Some(waker);
+    if let Some(task) = state.pending_task.take() {
+        state.start_task(task);
+    }
 }
 
 fn poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
@@ -2086,25 +2162,119 @@ fn app_spec() -> AppSpec<AppState> {
     }
 }
 
-fn state_from_compress_args(args: &[std::ffi::OsString]) -> Option<AppState> {
-    let index = args
-        .iter()
-        .position(|arg| arg.to_string_lossy() == "--compress")?;
-    let mut state = AppState::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellAction {
+    OpenInterface,
+    CompressZip,
+    CompressSevenZ,
+    CompressMinimum,
+}
+
+impl ShellAction {
+    fn from_arg(value: &str) -> Option<Self> {
+        match value {
+            "--compress" | "--compress-ui" => Some(Self::OpenInterface),
+            "--compress-zip" => Some(Self::CompressZip),
+            "--compress-7z" => Some(Self::CompressSevenZ),
+            "--compress-min" => Some(Self::CompressMinimum),
+            _ => None,
+        }
+    }
+}
+
+fn shell_output_location(inputs: &[PathBuf]) -> (PathBuf, String) {
+    let first = inputs.first().expect("at least one selected path");
+    let parent = first
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let base_name = if inputs.len() == 1 {
+        if first.is_dir() {
+            first.file_name()
+        } else {
+            first.file_stem().or_else(|| first.file_name())
+        }
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".into())
+    } else {
+        parent
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "archive".into())
+    };
+    (parent, base_name)
+}
+
+fn unique_archive_path(parent: &Path, base_name: &str, format: ArchiveFormat) -> PathBuf {
+    let first = parent.join(format!("{base_name}.{}", format.extension()));
+    if !first.exists() {
+        return first;
+    }
+    for index in 2.. {
+        let candidate = parent.join(format!("{base_name} ({index}).{}", format.extension()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("an unused archive path always exists")
+}
+
+fn state_from_shell_args(args: &[std::ffi::OsString]) -> Option<AppState> {
+    let (index, action) = args.iter().enumerate().find_map(|(index, arg)| {
+        ShellAction::from_arg(&arg.to_string_lossy()).map(|action| (index, action))
+    })?;
     let paths: Vec<PathBuf> = args.iter().skip(index + 1).map(PathBuf::from).collect();
+    let mut state = AppState::new();
     state.add_inputs(paths);
     state.screen = Screen::Create;
     if state.create_inputs.is_empty() {
         state.message = Some(Message::error("右键菜单没有传入选中的文件或文件夹"));
-    } else {
-        state.message = Some(Message::info(format!(
-            "已从右键菜单添加 {} 个项目",
-            state.create_inputs.len()
-        )));
+        return Some(state);
+    }
+
+    match action {
+        ShellAction::OpenInterface => {
+            state.message = Some(Message::info(format!(
+                "已从右键菜单添加 {} 个项目",
+                state.create_inputs.len()
+            )));
+        }
+        ShellAction::CompressZip => {
+            let (parent, base_name) = shell_output_location(&state.create_inputs);
+            let destination = unique_archive_path(&parent, &base_name, ArchiveFormat::Zip);
+            state.create_format = ArchiveFormat::Zip;
+            state.pending_task = Some(Task::Create {
+                format: ArchiveFormat::Zip,
+                inputs: state.create_inputs.clone(),
+                destination,
+                policy: CompressionPolicy::Standard,
+            });
+        }
+        ShellAction::CompressSevenZ => {
+            let (parent, base_name) = shell_output_location(&state.create_inputs);
+            let destination = unique_archive_path(&parent, &base_name, ArchiveFormat::SevenZ);
+            state.create_format = ArchiveFormat::SevenZ;
+            state.pending_task = Some(Task::Create {
+                format: ArchiveFormat::SevenZ,
+                inputs: state.create_inputs.clone(),
+                destination,
+                policy: CompressionPolicy::Standard,
+            });
+        }
+        ShellAction::CompressMinimum => {
+            let (parent, base_name) = shell_output_location(&state.create_inputs);
+            state.create_format = ArchiveFormat::SevenZ;
+            state.auto_compress = true;
+            state.pending_task = Some(Task::CreateMinimum {
+                inputs: state.create_inputs.clone(),
+                parent,
+                base_name,
+            });
+        }
     }
     Some(state)
 }
-
 fn run_app(initial_state: Option<AppState>) {
     let app = App::new(app_spec())
         .on_open_files(|state: &mut AppState, files, _| state.handle_drop(files));
@@ -2147,7 +2317,7 @@ fn main() {
             }
             return;
         }
-        if let Some(state) = state_from_compress_args(&args) {
+        if let Some(state) = state_from_shell_args(&args) {
             run_app(Some(state));
             return;
         }
@@ -2196,17 +2366,69 @@ mod tests {
     }
 
     #[test]
-    fn shell_compress_arguments_seed_the_build_screen() {
+    fn shell_actions_create_the_expected_tasks() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("report.txt");
         std::fs::write(&file, b"report").unwrap();
-        let args = [
-            std::ffi::OsString::from("--compress"),
-            file.clone().into_os_string(),
-        ];
-        let state = state_from_compress_args(&args).unwrap();
-        assert_eq!(state.screen, Screen::Create);
-        assert_eq!(state.create_inputs, vec![file]);
+        let arg = |flag: &str| {
+            [
+                std::ffi::OsString::from(flag),
+                file.clone().into_os_string(),
+            ]
+        };
+
+        let open_ui = state_from_shell_args(&arg("--compress-ui")).unwrap();
+        assert_eq!(open_ui.screen, Screen::Create);
+        assert!(open_ui.pending_task.is_none());
+
+        let zip = state_from_shell_args(&arg("--compress-zip")).unwrap();
+        assert!(matches!(
+            zip.pending_task,
+            Some(Task::Create {
+                format: ArchiveFormat::Zip,
+                policy: CompressionPolicy::Standard,
+                ..
+            })
+        ));
+
+        let sevenz = state_from_shell_args(&arg("--compress-7z")).unwrap();
+        assert!(matches!(
+            sevenz.pending_task,
+            Some(Task::Create {
+                format: ArchiveFormat::SevenZ,
+                policy: CompressionPolicy::Standard,
+                ..
+            })
+        ));
+
+        let minimum = state_from_shell_args(&arg("--compress-min")).unwrap();
+        assert!(matches!(
+            minimum.pending_task,
+            Some(Task::CreateMinimum { .. })
+        ));
+    }
+
+    #[test]
+    fn minimum_action_compares_formats_and_creates_a_valid_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("report.txt");
+        std::fs::write(&file, b"voidzip report ".repeat(2048)).unwrap();
+        let outcome = create_minimum_archive(&[file], temp.path(), "report").unwrap();
+        let TaskOutcome::Created {
+            path,
+            summary,
+            algorithm,
+        } = outcome
+        else {
+            panic!("minimum action must create an archive");
+        };
+        assert!(path.is_file());
+        assert!(matches!(
+            summary.format,
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ
+        ));
+        assert!(algorithm.contains(" · "));
+        assert!(open_archive(path).is_ok());
     }
 
     #[test]

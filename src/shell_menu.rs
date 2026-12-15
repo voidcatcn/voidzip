@@ -12,7 +12,7 @@ pub const MENU_CLSID: &str = "{6f8d48d7-6425-45f8-a50a-1b91f1bb8a91}";
 const CLSID_KEY: &str = "Software\\Classes\\CLSID\\{6f8d48d7-6425-45f8-a50a-1b91f1bb8a91}";
 const ALL_OBJECTS_KEY: &str = "Software\\Classes\\AllFilesystemObjects\\shell\\VoidZipCompress";
 const APP_KEY: &str = "Software\\VoidZip\\Shell";
-const MENU_TITLE: &str = "使用 VoidZip 压缩";
+const MENU_TITLE: &str = "VoidZip";
 const SHELL_DLL_NAME: &str = "voidzip_shell.dll";
 
 pub fn install_current_user() -> Result<(), String> {

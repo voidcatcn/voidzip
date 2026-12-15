@@ -6,15 +6,16 @@ use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOTIMPL, E_POINTER, HINSTANCE,
-    S_FALSE,
+    S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl};
 use windows::Win32::UI::Shell::{
-    ECF_DEFAULT, ECS_ENABLED, IEnumExplorerCommand, IExplorerCommand, IExplorerCommand_Impl,
-    IShellItemArray, SHStrDupW, SIGDN_FILESYSPATH,
+    ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECS_ENABLED, IEnumExplorerCommand, IEnumExplorerCommand_Impl,
+    IExplorerCommand, IExplorerCommand_Impl, IShellItemArray, SHStrDupW, SIGDN_FILESYSPATH,
 };
 use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, implement};
 use winreg::RegKey;
@@ -22,13 +23,87 @@ use winreg::enums::HKEY_CURRENT_USER;
 
 const CLSID_VOIDZIP_MENU: GUID = GUID::from_u128(0x6f8d48d7_6425_45f8_a50a_1b91f1bb8a91);
 const APP_KEY: &str = "Software\\VoidZip\\Shell";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAction {
+    Root,
+    OpenInterface,
+    CompressZip,
+    CompressSevenZ,
+    CompressMinimum,
+}
+
+pub fn submenu_entries() -> [(&'static str, &'static str); 4] {
+    MenuAction::SUBCOMMANDS.map(|action| {
+        (
+            action.title(),
+            action
+                .argument()
+                .expect("subcommands always carry an argument"),
+        )
+    })
+}
+
+impl MenuAction {
+    const SUBCOMMANDS: [Self; 4] = [
+        Self::OpenInterface,
+        Self::CompressZip,
+        Self::CompressSevenZ,
+        Self::CompressMinimum,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Root => "VoidZip",
+            Self::OpenInterface => "打开压缩界面",
+            Self::CompressZip => "压缩为 ZIP",
+            Self::CompressSevenZ => "压缩为 7Z",
+            Self::CompressMinimum => "压缩为最小",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Root => "VoidZip 压缩菜单",
+            Self::OpenInterface => "打开 VoidZip 并预填所选内容",
+            Self::CompressZip => "在当前位置创建 ZIP 压缩包",
+            Self::CompressSevenZ => "在当前位置创建 7Z 压缩包",
+            Self::CompressMinimum => "比较 ZIP 与 7Z，保留体积更小的压缩包",
+        }
+    }
+
+    fn argument(self) -> Option<&'static str> {
+        match self {
+            Self::Root => None,
+            Self::OpenInterface => Some("--compress-ui"),
+            Self::CompressZip => Some("--compress-zip"),
+            Self::CompressSevenZ => Some("--compress-7z"),
+            Self::CompressMinimum => Some("--compress-min"),
+        }
+    }
+
+    fn clsid(self) -> GUID {
+        let suffix = match self {
+            Self::Root => 0u128,
+            Self::OpenInterface => 2,
+            Self::CompressZip => 3,
+            Self::CompressSevenZ => 4,
+            Self::CompressMinimum => 5,
+        };
+        GUID::from_u128(0x6f8d48d7_6425_45f8_a50a_1b91f1bb8a91 + suffix)
+    }
+}
 
 #[implement(IExplorerCommand)]
-struct VoidZipMenu;
+struct VoidZipCommand {
+    action: MenuAction,
+}
 
-impl IExplorerCommand_Impl for VoidZipMenu_Impl {
+impl IExplorerCommand_Impl for VoidZipCommand_Impl {
     fn GetTitle(&self, _items: Ref<'_, IShellItemArray>) -> windows::core::Result<PWSTR> {
-        unsafe { SHStrDupW(&windows::core::HSTRING::from("使用 VoidZip 压缩")) }
+        let title = self.action.title();
+        unsafe { SHStrDupW(&windows::core::HSTRING::from(title)) }
     }
 
     fn GetIcon(&self, _items: Ref<'_, IShellItemArray>) -> windows::core::Result<PWSTR> {
@@ -39,11 +114,12 @@ impl IExplorerCommand_Impl for VoidZipMenu_Impl {
     }
 
     fn GetToolTip(&self, _items: Ref<'_, IShellItemArray>) -> windows::core::Result<PWSTR> {
-        unsafe { SHStrDupW(&windows::core::HSTRING::from("在 VoidZip 中压缩所选内容")) }
+        let tooltip = self.action.tooltip();
+        unsafe { SHStrDupW(&windows::core::HSTRING::from(tooltip)) }
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
-        Ok(CLSID_VOIDZIP_MENU)
+        Ok(self.action.clsid())
     }
 
     fn GetState(
@@ -59,6 +135,9 @@ impl IExplorerCommand_Impl for VoidZipMenu_Impl {
         items: Ref<'_, IShellItemArray>,
         _bind_ctx: Ref<'_, IBindCtx>,
     ) -> windows::core::Result<()> {
+        let Some(argument) = self.action.argument() else {
+            return Ok(());
+        };
         catch_unwind(AssertUnwindSafe(|| -> windows::core::Result<()> {
             let paths = collect_paths(items.ok()?)?;
             if paths.is_empty() {
@@ -66,8 +145,8 @@ impl IExplorerCommand_Impl for VoidZipMenu_Impl {
             }
             let exe = application_path().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             let mut command = Command::new(exe);
-            command.creation_flags(0x08000000);
-            command.arg("--compress").args(paths);
+            command.creation_flags(CREATE_NO_WINDOW);
+            command.arg(argument).args(paths);
             command
                 .spawn()
                 .map(|_| ())
@@ -77,11 +156,79 @@ impl IExplorerCommand_Impl for VoidZipMenu_Impl {
     }
 
     fn GetFlags(&self) -> windows::core::Result<u32> {
-        Ok(ECF_DEFAULT.0 as u32)
+        if self.action == MenuAction::Root {
+            Ok(ECF_HASSUBCOMMANDS.0 as u32)
+        } else {
+            Ok(ECF_DEFAULT.0 as u32)
+        }
     }
 
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        Err(E_NOTIMPL.into())
+        if self.action != MenuAction::Root {
+            return Err(E_NOTIMPL.into());
+        }
+        Ok(CommandEnumerator::new().into())
+    }
+}
+
+#[implement(IEnumExplorerCommand)]
+struct CommandEnumerator {
+    next: AtomicUsize,
+}
+
+impl CommandEnumerator {
+    fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
+    fn Next(
+        &self,
+        celt: u32,
+        commands: *mut Option<IExplorerCommand>,
+        fetched: *mut u32,
+    ) -> HRESULT {
+        if commands.is_null() {
+            return E_POINTER;
+        }
+        let mut written = 0u32;
+        while written < celt {
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(action) = MenuAction::SUBCOMMANDS.get(index).copied() else {
+                break;
+            };
+            let command: IExplorerCommand = VoidZipCommand { action }.into();
+            unsafe {
+                commands.add(written as usize).write(Some(command));
+            }
+            written += 1;
+        }
+        if !fetched.is_null() {
+            unsafe {
+                fetched.write(written);
+            }
+        }
+        if written == celt { S_OK } else { S_FALSE }
+    }
+
+    fn Skip(&self, celt: u32) -> windows::core::Result<()> {
+        self.next.fetch_add(celt as usize, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        self.next.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
+        let clone = CommandEnumerator {
+            next: AtomicUsize::new(self.next.load(Ordering::Relaxed)),
+        };
+        Ok(clone.into())
     }
 }
 
@@ -102,7 +249,10 @@ impl IClassFactory_Impl for MenuFactory_Impl {
         if !punkouter.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let command: IUnknown = VoidZipMenu.into();
+        let command: IUnknown = VoidZipCommand {
+            action: MenuAction::Root,
+        }
+        .into();
         unsafe { command.query(riid, ppvobject) }.ok()
     }
 
