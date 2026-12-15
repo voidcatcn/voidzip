@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::{ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveSummary, Result, collect_inputs};
+use super::{
+    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveSummary, CompressionPolicy, CreateDetails,
+    InputEntry, Result, collect_inputs,
+};
 
 pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
     let file = File::open(path)?;
@@ -48,34 +51,139 @@ pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
     })
 }
 
-pub(super) fn create_archive(inputs: &[PathBuf], destination: &Path) -> Result<usize> {
+#[derive(Clone, Copy)]
+struct ZipCandidate {
+    label: &'static str,
+    method: CompressionMethod,
+    level: Option<i64>,
+}
+
+fn standard_candidate() -> ZipCandidate {
+    ZipCandidate {
+        label: "Deflate",
+        method: CompressionMethod::Deflated,
+        level: None,
+    }
+}
+
+fn auto_candidates() -> [ZipCandidate; 6] {
+    [
+        ZipCandidate {
+            label: "Deflate",
+            method: CompressionMethod::Deflated,
+            level: Some(9),
+        },
+        ZipCandidate {
+            label: "BZip2",
+            method: CompressionMethod::Bzip2,
+            level: Some(9),
+        },
+        ZipCandidate {
+            label: "XZ",
+            method: CompressionMethod::Xz,
+            level: Some(9),
+        },
+        ZipCandidate {
+            label: "PPMd",
+            method: CompressionMethod::Ppmd,
+            level: Some(6),
+        },
+        ZipCandidate {
+            label: "Zstandard",
+            method: CompressionMethod::Zstd,
+            level: Some(22),
+        },
+        ZipCandidate {
+            label: "Stored",
+            method: CompressionMethod::Stored,
+            level: None,
+        },
+    ]
+}
+
+pub(super) fn create_archive(
+    inputs: &[PathBuf],
+    destination: &Path,
+    policy: CompressionPolicy,
+) -> Result<CreateDetails> {
     let entries = collect_inputs(inputs)?;
+    match policy {
+        CompressionPolicy::Standard => {
+            let entry_count = write_zip_archive(&entries, destination, standard_candidate())?;
+            Ok(CreateDetails {
+                entry_count,
+                algorithm: "Deflate",
+            })
+        }
+        CompressionPolicy::AutoBest => create_best_archive(&entries, destination),
+    }
+}
+
+fn create_best_archive(entries: &[InputEntry], destination: &Path) -> Result<CreateDetails> {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let temp_dir = tempfile::Builder::new()
+        .prefix(".voidzip-zip-")
+        .tempdir_in(parent)?;
+    let mut best: Option<(PathBuf, u64, &'static str)> = None;
+    let mut last_error = None;
+
+    for (index, candidate) in auto_candidates().into_iter().enumerate() {
+        let candidate_path = temp_dir.path().join(format!("candidate-{index}.zip"));
+        match write_zip_archive(entries, &candidate_path, candidate) {
+            Ok(_) => {
+                let size = candidate_path.metadata()?.len();
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_size, _)| size < *best_size)
+                {
+                    best = Some((candidate_path, size, candidate.label));
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    let (best_path, _, algorithm) = best.ok_or_else(|| {
+        last_error.unwrap_or_else(|| ArchiveError::Message("没有可用的 ZIP 压缩算法".into()))
+    })?;
+    std::fs::copy(best_path, destination)?;
+    Ok(CreateDetails {
+        entry_count: entries.len(),
+        algorithm,
+    })
+}
+
+fn write_zip_archive(
+    entries: &[InputEntry],
+    destination: &Path,
+    candidate: ZipCandidate,
+) -> Result<usize> {
     let file = File::create(destination)?;
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
+        .compression_method(candidate.method)
+        .compression_level(candidate.level)
         .large_file(true);
+    let directory_options =
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-    let mut count = 0_usize;
     for entry in entries {
         if entry.is_dir {
             let directory_name = if entry.name.ends_with('/') {
-                entry.name
+                entry.name.clone()
             } else {
                 format!("{}/", entry.name)
             };
-            writer.add_directory(directory_name, options)?;
+            writer.add_directory(directory_name, directory_options)?;
         } else {
-            writer.start_file(entry.name, options)?;
+            writer.start_file(entry.name.clone(), options)?;
             let mut source = File::open(&entry.source)?;
             io::copy(&mut source, &mut writer)?;
         }
-        count += 1;
     }
     writer.finish()?;
-    Ok(count)
+    Ok(entries.len())
 }
-
 pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;

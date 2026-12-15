@@ -46,6 +46,25 @@ impl ArchiveFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompressionPolicy {
+    #[default]
+    Standard,
+    AutoBest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateReport {
+    pub entry_count: usize,
+    pub algorithm: String,
+    pub archive_size: u64,
+}
+
+pub(super) struct CreateDetails {
+    pub entry_count: usize,
+    pub algorithm: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveEntry {
     pub path: String,
@@ -165,18 +184,34 @@ pub fn create_archive(
     format: ArchiveFormat,
     inputs: &[PathBuf],
     destination: impl AsRef<Path>,
-) -> Result<usize> {
+) -> Result<CreateReport> {
+    create_archive_with_policy(format, inputs, destination, CompressionPolicy::Standard)
+}
+
+pub fn create_archive_with_policy(
+    format: ArchiveFormat,
+    inputs: &[PathBuf],
+    destination: impl AsRef<Path>,
+    policy: CompressionPolicy,
+) -> Result<CreateReport> {
     if inputs.is_empty() {
         return Err(ArchiveError::Message("请至少选择一个文件或文件夹".into()));
     }
     let destination = destination.as_ref();
-    match format {
-        ArchiveFormat::Zip => zip::create_archive(inputs, destination),
-        ArchiveFormat::SevenZ => sevenz::create_archive(inputs, destination),
-        ArchiveFormat::Rar => Err(ArchiveError::Message(
-            "unrar 仅支持读取和解压，当前不能创建 RAR".into(),
-        )),
-    }
+    let details = match format {
+        ArchiveFormat::Zip => zip::create_archive(inputs, destination, policy)?,
+        ArchiveFormat::SevenZ => sevenz::create_archive(inputs, destination, policy)?,
+        ArchiveFormat::Rar => {
+            return Err(ArchiveError::Message(
+                "unrar 仅支持读取和解压，当前不能创建 RAR".into(),
+            ));
+        }
+    };
+    Ok(CreateReport {
+        entry_count: details.entry_count,
+        algorithm: details.algorithm.to_owned(),
+        archive_size: destination.metadata()?.len(),
+    })
 }
 
 pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
@@ -413,6 +448,62 @@ mod tests {
         let error = extract_archive(&archive_path, &output).unwrap_err();
         assert!(matches!(error, ArchiveError::UnsafePath(_)));
         assert!(!temp.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn optional_auto_policy_never_creates_a_larger_zip() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("compressible.txt");
+        std::fs::write(&source, b"voidzip automatic compression ".repeat(4096)).unwrap();
+
+        let standard_path = temp.path().join("standard.zip");
+        let auto_path = temp.path().join("auto.zip");
+        let standard = create_archive(
+            ArchiveFormat::Zip,
+            std::slice::from_ref(&source),
+            &standard_path,
+        )
+        .unwrap();
+        let automatic = create_archive_with_policy(
+            ArchiveFormat::Zip,
+            std::slice::from_ref(&source),
+            &auto_path,
+            CompressionPolicy::AutoBest,
+        )
+        .unwrap();
+
+        assert_eq!(standard.algorithm, "Deflate");
+        assert!(automatic.archive_size <= standard.archive_size);
+        assert!(!automatic.algorithm.is_empty());
+        assert!(open_archive(&auto_path).is_ok());
+    }
+
+    #[test]
+    fn optional_auto_policy_never_creates_a_larger_sevenz() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("compressible.txt");
+        std::fs::write(&source, b"voidzip automatic compression ".repeat(4096)).unwrap();
+
+        let standard_path = temp.path().join("standard.7z");
+        let auto_path = temp.path().join("auto.7z");
+        let standard = create_archive(
+            ArchiveFormat::SevenZ,
+            std::slice::from_ref(&source),
+            &standard_path,
+        )
+        .unwrap();
+        let automatic = create_archive_with_policy(
+            ArchiveFormat::SevenZ,
+            std::slice::from_ref(&source),
+            &auto_path,
+            CompressionPolicy::AutoBest,
+        )
+        .unwrap();
+
+        assert_eq!(standard.algorithm, "LZMA2");
+        assert!(automatic.archive_size <= standard.archive_size);
+        assert!(!automatic.algorithm.is_empty());
+        assert!(open_archive(&auto_path).is_ok());
     }
 
     #[test]

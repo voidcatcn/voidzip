@@ -12,8 +12,8 @@ use rune::{
     TextStyle, Tx, Waker, col, el, icon, oklch, oklcha, row, text,
 };
 use voidzip::archive::{
-    ArchiveFormat, ArchiveSummary, create_archive, extract_archive, is_supported_archive,
-    open_archive,
+    ArchiveFormat, ArchiveSummary, CompressionPolicy, create_archive_with_policy, extract_archive,
+    is_supported_archive, open_archive,
 };
 
 const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
@@ -104,6 +104,7 @@ struct AppState {
     summary: Option<ArchiveSummary>,
     create_inputs: Vec<PathBuf>,
     create_format: ArchiveFormat,
+    auto_compress: bool,
     busy: bool,
     task_label: Option<String>,
     spinner_step: u64,
@@ -124,6 +125,7 @@ impl AppState {
             summary: None,
             create_inputs: Vec::new(),
             create_format: ArchiveFormat::Zip,
+            auto_compress: false,
             busy: false,
             task_label: None,
             spinner_step: 0,
@@ -196,12 +198,17 @@ impl AppState {
                 self.last_output = None;
                 self.message = Some(Message::success("压缩包已载入"));
             }
-            Ok(TaskOutcome::Created { path, summary }) => {
+            Ok(TaskOutcome::Created {
+                path,
+                summary,
+                algorithm,
+            }) => {
                 self.archive_path = Some(path.clone());
                 self.summary = Some(summary);
                 self.screen = Screen::Browse;
                 self.message = Some(Message::success(format!(
-                    "压缩包已创建：{}",
+                    "已用 {} 创建：{}",
+                    algorithm,
                     display_name(&path)
                 )));
                 self.last_output = Some(path);
@@ -253,6 +260,7 @@ enum TaskOutcome {
     Created {
         path: PathBuf,
         summary: ArchiveSummary,
+        algorithm: String,
     },
     Extracted {
         path: PathBuf,
@@ -265,6 +273,7 @@ enum Task {
         format: ArchiveFormat,
         inputs: Vec<PathBuf>,
         destination: PathBuf,
+        policy: CompressionPolicy,
     },
     Extract {
         archive: PathBuf,
@@ -292,12 +301,15 @@ fn run_task(task: Task) -> Result<TaskOutcome, String> {
             format,
             inputs,
             destination,
+            policy,
         } => {
-            create_archive(format, &inputs, &destination).map_err(|error| error.to_string())?;
+            let report = create_archive_with_policy(format, &inputs, &destination, policy)
+                .map_err(|error| error.to_string())?;
             let summary = open_archive(&destination).map_err(|error| error.to_string())?;
             Ok(TaskOutcome::Created {
                 path: destination,
                 summary,
+                algorithm: report.algorithm,
             })
         }
         Task::Extract {
@@ -429,6 +441,11 @@ fn save_new_archive(state: &mut AppState, tx: &mut Tx) {
     }
     .filter(format.label(), &[format.extension()]);
     let inputs = state.create_inputs.clone();
+    let policy = if state.auto_compress {
+        CompressionPolicy::AutoBest
+    } else {
+        CompressionPolicy::Standard
+    };
 
     tx.save_file(
         options,
@@ -439,6 +456,7 @@ fn save_new_archive(state: &mut AppState, tx: &mut Tx) {
                     format,
                     inputs: inputs.clone(),
                     destination,
+                    policy,
                 });
             }
             Ok(None) => {}
@@ -1506,6 +1524,86 @@ where
         .on_press(on_press)
 }
 
+fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    let selected = state.auto_compress;
+    let switch = if selected {
+        row()
+            .w(32.0)
+            .h(18.0)
+            .radius(9.0)
+            .padding(2.0)
+            .justify_end()
+            .fill(p.accent)
+            .child(el().size(14.0, 14.0).radius(7.0).fill(p.accent_text))
+    } else {
+        row()
+            .w(32.0)
+            .h(18.0)
+            .radius(9.0)
+            .padding(2.0)
+            .justify_start()
+            .fill(p.line_strong)
+            .child(el().size(14.0, 14.0).radius(7.0).fill(p.text_muted))
+    };
+
+    row()
+        .key("auto-compress")
+        .role("switch")
+        .label("自动选择最高压缩率")
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .padding(10.0)
+        .gap(12.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if selected {
+            p.accent.alpha(0.09)
+        } else {
+            p.text.alpha(0.025)
+        })
+        .hover(p.text.alpha(0.045))
+        .press(p.text.alpha(0.075))
+        .border(
+            1.0,
+            if selected {
+                p.accent.alpha(0.4)
+            } else {
+                p.line
+            },
+        )
+        .hover_border(if selected {
+            p.accent.alpha(0.65)
+        } else {
+            p.line_strong
+        })
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
+        .motion(tok::motion::SNAPPY)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(small_text(
+                    "自动选择最高压缩率",
+                    11.2,
+                    600.0,
+                    if selected { p.accent } else { p.text },
+                ))
+                .child(small_text(
+                    "逐个试压选最小体积；较慢，ZIP 可能降低兼容性",
+                    9.6,
+                    420.0,
+                    p.text_muted,
+                )),
+        )
+        .child(switch)
+        .on_press(|state: &mut AppState, _tx: &mut Tx| {
+            state.auto_compress = !state.auto_compress;
+        })
+}
+
 fn create_view(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let can_create = !state.create_inputs.is_empty() && !state.busy;
@@ -1635,6 +1733,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
             dark,
             |state: &mut AppState, _tx: &mut Tx| state.create_format = ArchiveFormat::SevenZ,
         ))
+        .child(auto_compress_toggle(state, dark))
         .child(divider(dark))
         .child(info_line(
             "项目",
@@ -1643,8 +1742,20 @@ fn create_view(state: &AppState, dark: bool) -> El {
             false,
         ))
         .child(info_line(
+            "策略",
+            if state.auto_compress {
+                "自动择优".into()
+            } else {
+                "标准".into()
+            },
+            dark,
+            state.auto_compress,
+        ))
+        .child(info_line(
             "引擎",
-            if zip_selected {
+            if state.auto_compress {
+                "自动试压".into()
+            } else if zip_selected {
                 "DEFLATE".into()
             } else {
                 "LZMA2".into()
@@ -1911,6 +2022,16 @@ fn main() {
                     "无法读取压缩包：文件已损坏或扩展名与内容不匹配",
                 ));
             }),
+            ("create-auto", |state| {
+                state.screen = Screen::Create;
+                state.create_format = ArchiveFormat::Zip;
+                state.auto_compress = true;
+                state.create_inputs = vec![
+                    PathBuf::from("D:/Projects/voidzip/src"),
+                    PathBuf::from("D:/Projects/voidzip/Cargo.toml"),
+                    PathBuf::from("D:/Projects/voidzip/README.md"),
+                ];
+            }),
             ("create-long", |state| {
                 state.screen = Screen::Create;
                 state.create_format = ArchiveFormat::Zip;
@@ -1957,6 +2078,20 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
         assert_eq!(runtime.state.screen, Screen::Browse);
+    }
+
+    #[test]
+    fn auto_compression_is_optional_and_toggleable() {
+        let mut runtime = runtime();
+        assert!(!runtime.state.auto_compress);
+        runtime.update(|state, _| state.screen = Screen::Create);
+        runtime.frame(1.0 / 60.0);
+
+        let (x, y) = runtime.find("auto-compress").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert!(runtime.state.auto_compress);
     }
 
     #[test]

@@ -16,6 +16,7 @@ RAR 只读是后端能力限制：`unrar` 不提供 RAR 创建接口。VZ 尚未
 ## 已实现
 
 - 原生文件选择器：打开 ZIP / 7Z / RAR，选择文件或文件夹创建归档。
+- 可选自动择优：实际试压候选算法并选择最小归档；默认使用兼容的 DEFLATE / LZMA2，自动模式更慢，ZIP 极端算法可能降低第三方兼容性。
 - 拖放：单个受支持归档会直接打开；其他文件或文件夹会进入新建压缩包流程。
 - 后台压缩与解压：界面保持可交互，完成后通过通道唤醒 Rune 状态循环。
 - 归档条目浏览：路径、原始大小、压缩大小、压缩率、加密状态。
@@ -65,7 +66,7 @@ cargo run -- --snap artifacts/archive.png --scene archive
 cargo run -- --snap artifacts/create.png --scene create
 ```
 
-可用场景：`empty`、`archive`、`create`、`busy`、`loading`、`error`、`create-long`。
+可用场景：`empty`、`archive`、`create`、`create-auto`、`busy`、`loading`、`error`、`create-long`。
 
 ## 结构
 
