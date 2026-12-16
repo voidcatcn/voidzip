@@ -12,7 +12,7 @@ mod zip;
 pub use vz::{
     ArchiveCodec, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, DELTA_DISTANCE_PRESETS,
     DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS, THREAD_PRESETS,
-    VzBlockSizeRecommendation, VzOptions, ZSTD_WINDOW_LOG_PRESETS,
+    VzBlockSizeRecommendation, VzOptions, VzSearchPreset, ZSTD_WINDOW_LOG_PRESETS,
 };
 
 use std::fs::File;

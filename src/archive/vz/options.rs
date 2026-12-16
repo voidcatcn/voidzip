@@ -92,18 +92,113 @@ impl ArchiveCodec {
     }
 }
 
+/// Candidate presets for per-block automatic codec selection.
+///
+/// All presets run candidates concurrently. The default `Top4` balances the
+/// strongest ratio codecs with early cancellation; `Full` is meant for
+/// exhaustive comparison/testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum VzSearchPreset {
+    Top2,
+    #[default]
+    Top4,
+    Full,
+}
+
+static TOP2_CODECS: [ArchiveCodec; 2] = [ArchiveCodec::Lzma2, ArchiveCodec::Brotli];
+static TOP4_CODECS: [ArchiveCodec; 4] = [
+    ArchiveCodec::Lzma2,
+    ArchiveCodec::Brotli,
+    ArchiveCodec::Lzma,
+    ArchiveCodec::Ppmd,
+];
+static FULL_CODECS: [ArchiveCodec; 8] = [
+    ArchiveCodec::Lzma2,
+    ArchiveCodec::Brotli,
+    ArchiveCodec::Lzma,
+    ArchiveCodec::Ppmd,
+    ArchiveCodec::Zstd,
+    ArchiveCodec::Deflate,
+    ArchiveCodec::Lz4,
+    ArchiveCodec::Snappy,
+];
+
+impl VzSearchPreset {
+    /// Codec candidates in evaluation order, strongest-ratio algorithms first.
+    pub fn codecs(self) -> &'static [ArchiveCodec] {
+        match self {
+            Self::Top2 => &TOP2_CODECS,
+            Self::Top4 => &TOP4_CODECS,
+            Self::Full => &FULL_CODECS,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top2 => "TOP2",
+            Self::Top4 => "TOP4",
+            Self::Full => "全量",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Top2 => "LZMA2 + Brotli",
+            Self::Top4 => "LZMA2 + Brotli + LZMA + PPMd",
+            Self::Full => "全部 8 种算法",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Top2 => Self::Top4,
+            Self::Top4 => Self::Full,
+            Self::Full => Self::Top2,
+        }
+    }
+
+    pub const fn previous(self) -> Self {
+        match self {
+            Self::Top2 => Self::Full,
+            Self::Top4 => Self::Top2,
+            Self::Full => Self::Top4,
+        }
+    }
+
+    /// VZ v1 header bits 6-7. Code 0 is `Full` so legacy archives keep their
+    /// original all-algorithms behavior.
+    pub const fn header_code(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Top2 => 1,
+            Self::Top4 => 2,
+        }
+    }
+
+    pub const fn from_header_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Full),
+            1 => Some(Self::Top2),
+            2 => Some(Self::Top4),
+            _ => None,
+        }
+    }
+}
 /// VZ compression and container settings.
 ///
 /// `block_enabled` enables per-block codec selection. When it is disabled,
 /// each solid group is compressed as one stream with `archive_codec` (Zstd by
 /// default). `auto_block_codec` lets each block choose the smallest codec from
-/// all eight algorithms.
+/// the selected [`VzSearchPreset`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VzOptions {
     pub block_enabled: bool,
     pub block_size_mib: u64,
     pub auto_block_codec: bool,
+    pub search_preset: VzSearchPreset,
     pub archive_codec: ArchiveCodec,
     pub compression_level: u8,
     pub dictionary_size_mib: u32,
@@ -133,6 +228,7 @@ impl Default for VzOptions {
             block_enabled: true,
             block_size_mib: 4,
             auto_block_codec: true,
+            search_preset: VzSearchPreset::Top4,
             archive_codec: ArchiveCodec::Zstd,
             compression_level: 6,
             dictionary_size_mib: 16,
@@ -234,9 +330,9 @@ impl VzOptions {
         self.block_enabled && self.auto_block_codec
     }
 
-    /// Estimate how many compression workers fit in the configured memory
-    /// budget. Blocks are processed independently; the budget limits the
-    /// number of concurrent raw buffers, dictionaries and codec contexts.
+    /// Estimate how many total compression workers fit in the configured
+    /// memory and thread budgets. The same limit caps concurrent blocks and
+    /// concurrent codec candidates inside a block.
     pub fn effective_workers(self, block_bytes: u64) -> usize {
         let dictionary = u64::from(self.dictionary_size_bytes());
         let worker_bytes = block_bytes
@@ -262,6 +358,7 @@ mod tests {
         assert_eq!(options.archive_codec, ArchiveCodec::Zstd);
         assert!(options.block_enabled);
         assert!(options.auto_block_codec);
+        assert_eq!(options.search_preset, VzSearchPreset::Top4);
         assert!(options.bt4);
         assert!(options.extension_sort);
         assert!(options.bcj2_auto);
@@ -288,6 +385,40 @@ mod tests {
         };
         assert!(roomy.effective_workers(4 * MIB) > 1);
     }
+    #[test]
+    fn search_presets_cover_top2_top4_and_full_candidates() {
+        assert_eq!(
+            VzSearchPreset::Top2.codecs(),
+            &[ArchiveCodec::Lzma2, ArchiveCodec::Brotli]
+        );
+        assert_eq!(VzSearchPreset::Top4.codecs().len(), 4);
+        assert!(VzSearchPreset::Top4.codecs().contains(&ArchiveCodec::Lzma2));
+        assert!(
+            VzSearchPreset::Top4
+                .codecs()
+                .contains(&ArchiveCodec::Brotli)
+        );
+        assert!(VzSearchPreset::Top4.codecs().contains(&ArchiveCodec::Lzma));
+        assert!(VzSearchPreset::Top4.codecs().contains(&ArchiveCodec::Ppmd));
+        assert_eq!(VzSearchPreset::Full.codecs().len(), 8);
+        for codec in ArchiveCodec::ALL {
+            assert!(VzSearchPreset::Full.codecs().contains(&codec));
+        }
+        for preset in [
+            VzSearchPreset::Top2,
+            VzSearchPreset::Top4,
+            VzSearchPreset::Full,
+        ] {
+            assert_eq!(
+                VzSearchPreset::from_header_code(preset.header_code()),
+                Some(preset)
+            );
+        }
+        assert_eq!(VzSearchPreset::Top4.next(), VzSearchPreset::Full);
+        assert_eq!(VzSearchPreset::Top2.previous(), VzSearchPreset::Full);
+        assert!(VzSearchPreset::from_header_code(3).is_none());
+    }
+
     #[test]
     fn normalization_keeps_lzma_context_bits_compatible() {
         let options = VzOptions {

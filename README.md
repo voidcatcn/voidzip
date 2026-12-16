@@ -17,12 +17,12 @@ RAR 只读是后端能力限制：`unrar` 不提供 RAR 创建接口。
 
 VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](docs/VZ_FORMAT.md)。
 
-- **块级多算法**：启用块后可按 `block_size_mib` 切块；开启逐块自动选码时，对每块实际试压 Zstd、LZMA、LZMA2、DEFLATE、Brotli、LZ4、Snappy 与 PPMd，保留最小结果。若压缩结果没有变小，则回退为未过滤的 Stored 块。
+- **块级多算法**：启用块后可按 `block_size_mib` 切块；开启逐块自动选码时默认使用 **TOP4** 预设（LZMA2、Brotli、LZMA、PPMd），也可选择 **TOP2**（LZMA2、Brotli）或 **全量 8 算法**。候选算法在线程/内存预算内并行试压，共享当前最优字节上限；流式编码器输出达到/超过上限时立即中止，多线程 LZMA2 同时收到取消标志。若所有结果都没有变小，则回退为未过滤的 Stored 块。
 - **3-bit 算法表**：每个块固定 3 bit 算法编码，按 LSB-first 紧密打包为 `ceil(block_count * 3 / 8)` 字节；Stored 使用独立块标志位，不占用算法槽。
 - **打包压缩算法**：默认 Zstd。关闭块、关闭逐块自动选码或写入 Stored 块的算法记录时使用该算法。
-- **自动选块大小**：新建 VZ 页的块大小行提供“自动”按钮（无障碍标签“自动选块大小”）。后台对 1/2/4/8/…/4096 MiB 候选真实生成完整候选归档并比较最终字节数，因此压缩收益、3-bit 算法表、块记录与索引开销都计入结果。
+- **自动选块大小**：新建 VZ 页的块大小行提供“自动”按钮（无障碍标签“自动选块大小”）。后台对 1/2/4/8/…/4096 MiB 候选执行两阶段搜索：先用并行固定 LZMA2 代理（筛选等级上限 6，仍包含真实 3-bit 表、块记录与索引）筛出最优块大小，再用当前自动选码预设完整复核并确认最终归档。
 - **固实数据**：文件可先按扩展名排序（默认开启），再按 `solid_data_size_mib` 聚合固实组；启用块时在固实组内部按 `block_size_mib` 切块。
-- **资源控制**：支持压缩等级 0-9、字典大小、CPU 线程数与内存预算；多个块并行压缩，单块 Zstd/LZMA2 候选可使用多线程编码器，worker 数受内存预算约束。
+- **资源控制**：支持压缩等级 0-9、字典大小、CPU 线程数与内存预算；块任务与块内算法候选共享同一并发上限，worker 数受线程与内存预算共同约束。
 - **算法专属参数**：LZMA/LZMA2 提供 `lc`/`lp`/`pb` 与 BT4/HC4 匹配器（Binary Tree 4-byte 默认开启）；Zstd 窗口对数、Brotli 窗口对数与 PPMd 阶数可调；DEFLATE 使用压缩等级，LZ4/Snappy 使用内置高速策略。
 - **高级过滤器**：BCJ2（检测到 PE/ELF/Mach-O 等可执行文件时默认尝试）、Delta（检测到音频/视频时默认尝试）与按扩展名排序均默认开启。组合顺序固定为 Delta → BCJ2，逆变换为 BCJ2 → Delta；只有过滤后压缩更小时才采用。
 - **设置持久化**：设置页包含“右键菜单”与“VZ 格式”两个分区。VZ 配置保存为当前用户 JSON（Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`），并用于新建 VZ 与右键“压缩为最小”。
@@ -115,6 +115,7 @@ cargo test --bin voidzip minimum_window_and_large_text_have_no_fixed_element_ove
 
 - ZIP、7Z 创建、列目录、解压往返。
 - VZ 统一 API 创建/列目录/解压往返、8 种算法逐一往返、BCJ2/Delta/组合过滤往返、3-bit 算法表跨字节与填充位校验、固实分组与扩展名排序、块禁用时自定义 LZMA2、自动块大小结果、路径穿越与损坏拒绝。
+- VZ 自动选码：TOP2/TOP4/全量预设往返与文件头记录、所有编码器在共享上限下的取消路径、16 KiB 检查点与提前终止、不可压缩数据回退 Stored。
 - RAR 实际测试归档的列目录和解压。
 - ZIP 路径穿越拦截。
 - 同名顶层项目去重、解压目录避让和扩展名规范化。
@@ -131,6 +132,12 @@ cargo run -- --snap artifacts/settings-vz.png --scene settings-vz
 
 可用场景：`empty`、`archive`、`create`、`create-auto`、`create-vz`、`create-long`、`settings`、`settings-off`、`settings-vz`、`busy`、`loading`、`error`。
 
+VZ 基准示例会先执行自动选块大小，再按选中的块大小创建并校验归档：
+
+```powershell
+cargo run --release --example vz_bench -- <input> <output.vz> [threads] [top2|top4|full]
+```
+
 ## 结构
 
 ```text
@@ -143,7 +150,7 @@ src/
     mod.rs               # VZ 创建/读取/解压、并行压缩与自动块大小
     options.rs           # 公开 VZ 配置、算法枚举与预设
     format.rs            # 文件头、索引、3-bit 表、CRC 与安全校验
-    codec.rs             # 8 种块算法适配器与往返测试
+    codec.rs             # 8 种块算法、受限 writer 与提前取消
     filter.rs            # BCJ2、Delta 与文件类型检测
     planner.rs           # 扩展名排序、固实分组与块规划
   app_settings.rs        # 当前用户 VZ 配置加载与原子保存

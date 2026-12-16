@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::options::{ArchiveCodec, VzOptions};
+use super::options::{ArchiveCodec, VzOptions, VzSearchPreset};
 
 use crate::archive::{ArchiveError, Result};
 
@@ -23,12 +23,15 @@ const HEADER_FLAG_EXTENSION_SORT: u32 = 1 << 2;
 const HEADER_FLAG_BCJ2_AUTO: u32 = 1 << 3;
 const HEADER_FLAG_DELTA_AUTO: u32 = 1 << 4;
 const HEADER_FLAG_BT4: u32 = 1 << 5;
+const HEADER_FLAG_PRESET_SHIFT: u32 = 6;
+const HEADER_FLAG_PRESET_MASK: u32 = 0b11 << HEADER_FLAG_PRESET_SHIFT;
 const HEADER_FLAGS_MASK: u32 = HEADER_FLAG_BLOCK_ENABLED
     | HEADER_FLAG_AUTO_BLOCK_CODEC
     | HEADER_FLAG_EXTENSION_SORT
     | HEADER_FLAG_BCJ2_AUTO
     | HEADER_FLAG_DELTA_AUTO
-    | HEADER_FLAG_BT4;
+    | HEADER_FLAG_BT4
+    | HEADER_FLAG_PRESET_MASK;
 
 const BLOCK_FLAG_STORED: u8 = 1 << 0;
 const BLOCK_FLAG_BCJ2: u8 = 1 << 1;
@@ -70,6 +73,7 @@ impl VzArchiveHeader {
         if options.bt4 {
             flags |= HEADER_FLAG_BT4;
         }
+        flags |= u32::from(options.search_preset.header_code()) << HEADER_FLAG_PRESET_SHIFT;
         flags
     }
 }
@@ -279,7 +283,10 @@ pub fn decode_index(bytes: &[u8], header: &VzArchiveHeader, file_len: u64) -> Re
     }
 
     let mut reader = SliceReader::new(payload);
-    let options = read_options(&mut reader)?;
+    let preset_code = ((header.flags & HEADER_FLAG_PRESET_MASK) >> HEADER_FLAG_PRESET_SHIFT) as u8;
+    let search_preset = VzSearchPreset::from_header_code(preset_code)
+        .ok_or_else(|| invalid("VZ 文件头包含未知自动选码预设"))?;
+    let options = read_options(&mut reader, search_preset)?;
     let entry_count = reader.u32()? as usize;
     let block_count = reader.u32()? as usize;
     let codec_table_len = reader.u32()? as usize;
@@ -478,7 +485,7 @@ fn write_options(out: &mut Vec<u8>, options: &VzOptions) {
     out.extend_from_slice(&options.delta_distance.to_le_bytes());
 }
 
-fn read_options(reader: &mut SliceReader<'_>) -> Result<VzOptions> {
+fn read_options(reader: &mut SliceReader<'_>, search_preset: VzSearchPreset) -> Result<VzOptions> {
     let archive_codec =
         ArchiveCodec::from_code(reader.u8()?).ok_or_else(|| invalid("VZ 索引包含未知打包算法"))?;
     let compression_level = reader.u8()?;
@@ -493,6 +500,7 @@ fn read_options(reader: &mut SliceReader<'_>) -> Result<VzOptions> {
         compression_level,
         block_enabled,
         auto_block_codec,
+        search_preset,
         extension_sort,
         bcj2_auto,
         delta_auto,

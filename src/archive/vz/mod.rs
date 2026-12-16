@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
 use format::{
@@ -29,7 +29,7 @@ use crate::archive::{
 pub use options::{
     ArchiveCodec, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, DELTA_DISTANCE_PRESETS,
     DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS, THREAD_PRESETS, VzOptions,
-    ZSTD_WINDOW_LOG_PRESETS,
+    VzSearchPreset, ZSTD_WINDOW_LOG_PRESETS,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub struct VzBlockSizeRecommendation {
     pub block_count: usize,
     pub codec_table_bytes: usize,
     pub compared_candidates: usize,
-    pub saved_bytes: u64,
+    pub verified_candidates: usize,
 }
 
 struct CompressedBlockFile {
@@ -187,8 +187,31 @@ fn compress_blocks(
         .max()
         .unwrap_or(0);
     let parallel_limit = options.effective_workers(max_block);
-    let worker_count = parallel_limit.min(plan.blocks.len().max(1));
-    let intra_workers = if plan.blocks.len() <= 1 {
+    let auto_codec = options.effective_auto_block_codec();
+    let candidate_count = if auto_codec {
+        options.search_preset.codecs().len().max(1)
+    } else {
+        1
+    };
+    let desired_candidate_threads = candidate_count.min(parallel_limit).max(1);
+    let worker_count = if auto_codec {
+        (parallel_limit / desired_candidate_threads)
+            .max(1)
+            .min(plan.blocks.len().max(1))
+    } else {
+        parallel_limit.min(plan.blocks.len().max(1))
+    };
+    let candidate_threads = if auto_codec {
+        (parallel_limit / worker_count).max(1).min(candidate_count)
+    } else {
+        1
+    };
+    // Candidate algorithms already run in parallel. LZMA2 stays single-stream
+    // during automatic selection to preserve the smallest size; fixed-codec
+    // single-block jobs may still use its internal worker pool.
+    let intra_workers = if auto_codec {
+        1
+    } else if plan.blocks.len() <= 1 {
         parallel_limit
     } else {
         1
@@ -208,7 +231,13 @@ fn compress_blocks(
                         let Some(spec) = blocks.get(index) else {
                             break;
                         };
-                        let result = process_block(spec, options, intra_workers, block_temp_path);
+                        let result = process_block(
+                            spec,
+                            options,
+                            candidate_threads,
+                            intra_workers,
+                            block_temp_path,
+                        );
                         let failed = result.is_err();
                         let _ = sender.send((spec.index, result));
                         if failed {
@@ -246,12 +275,14 @@ fn compress_blocks(
 fn process_block(
     spec: &BlockSpec,
     options: &VzOptions,
+    candidate_threads: usize,
     intra_workers: usize,
     block_temp_path: &Path,
 ) -> Result<CompressedBlockFile> {
     let raw = planner::read_block(spec)?;
     let raw_crc32 = crc32fast::hash(&raw);
-    let choice = choose_block_compression(raw, spec.hints, options, intra_workers)?;
+    let choice =
+        choose_block_compression(raw, spec.hints, options, candidate_threads, intra_workers)?;
     let stored_crc32 = crc32fast::hash(&choice.bytes);
     let stored_size = u64::try_from(choice.bytes.len())
         .map_err(|_| ArchiveError::Vz("VZ 压缩块大小超出平台限制".into()))?;
@@ -277,17 +308,23 @@ fn choose_block_compression(
     raw: Vec<u8>,
     hints: filter::BlockHints,
     options: &VzOptions,
+    candidate_threads: usize,
     intra_workers: usize,
 ) -> Result<BlockChoice> {
-    let codecs = if options.effective_auto_block_codec() {
-        ordered_codec_candidates(options.archive_codec)
+    let auto_codec = options.effective_auto_block_codec();
+    let codecs: Vec<ArchiveCodec> = if auto_codec {
+        options.search_preset.codecs().to_vec()
     } else {
         vec![options.archive_codec]
     };
     let filters = filter::filter_candidates(options, hints);
     let raw_len = raw.len();
-    let mut best: Option<BlockChoice> = None;
+    let state = SelectionState {
+        best: Mutex::new(None),
+        limit: Arc::new(AtomicUsize::new(raw_len.max(1))),
+    };
     let mut last_error: Option<ArchiveError> = None;
+    let mut any_non_error = false;
 
     for filter_flags in filters {
         let filtered = if filter_flags.is_none() {
@@ -302,46 +339,34 @@ fn choose_block_compression(
             }
         };
         let input = filtered.as_deref().unwrap_or(&raw);
-
-        for &codec in &codecs {
-            match codec::encode(codec, input, options, intra_workers) {
-                Ok((bytes, codec_prop)) => {
-                    let is_better = best
-                        .as_ref()
-                        .is_none_or(|current| bytes.len() < current.bytes.len());
-                    if is_better {
-                        best = Some(BlockChoice {
-                            codec,
-                            stored: false,
-                            filter: filter_flags,
-                            delta_distance: if filter_flags.delta {
-                                options.delta_distance
-                            } else {
-                                0
-                            },
-                            codec_prop,
-                            bytes,
-                        });
-                    }
-                }
-                Err(error) => {
-                    if codecs.len() == 1 {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                }
+        let outcome = run_codec_round(
+            input,
+            filter_flags,
+            &codecs,
+            options,
+            candidate_threads,
+            intra_workers,
+            &state,
+        );
+        any_non_error |= outcome.finished || outcome.cancelled;
+        if let Some(error) = outcome.error {
+            if filter_flags.is_none() && !auto_codec {
+                return Err(error);
             }
+            last_error = Some(error);
         }
     }
 
-    match best {
-        Some(best) if best.bytes.len() < raw_len => return Ok(best),
-        Some(_) => {}
-        None => {
-            if let Some(error) = last_error {
-                return Err(error);
-            }
-        }
+    let best = state
+        .best
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(best) = best {
+        return Ok(best);
+    }
+    if !any_non_error && let Some(error) = last_error {
+        return Err(error);
     }
 
     let mut raw = raw;
@@ -356,17 +381,103 @@ fn choose_block_compression(
     })
 }
 
-fn ordered_codec_candidates(preferred: ArchiveCodec) -> Vec<ArchiveCodec> {
-    let mut codecs = Vec::with_capacity(ArchiveCodec::ALL.len());
-    codecs.push(preferred);
-    codecs.extend(
-        ArchiveCodec::ALL
-            .into_iter()
-            .filter(|codec| *codec != preferred),
-    );
-    codecs
+struct SelectionState {
+    best: Mutex<Option<BlockChoice>>,
+    limit: Arc<AtomicUsize>,
 }
 
+#[derive(Default)]
+struct RoundOutcome {
+    finished: bool,
+    cancelled: bool,
+    error: Option<ArchiveError>,
+}
+
+fn run_codec_round(
+    input: &[u8],
+    filter_flags: filter::FilterFlags,
+    codecs: &[ArchiveCodec],
+    options: &VzOptions,
+    candidate_threads: usize,
+    intra_workers: usize,
+    state: &SelectionState,
+) -> RoundOutcome {
+    let workers = candidate_threads.min(codecs.len()).max(1);
+    let next_codec = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_codec = &next_codec;
+            handles.push(scope.spawn(move || -> RoundOutcome {
+                let mut outcome = RoundOutcome::default();
+                loop {
+                    let index = next_codec.fetch_add(1, Ordering::Relaxed);
+                    let Some(&codec) = codecs.get(index) else {
+                        break;
+                    };
+                    match codec::encode_with_limit(
+                        codec,
+                        input,
+                        options,
+                        intra_workers,
+                        Arc::clone(&state.limit),
+                    ) {
+                        Ok(codec::EncodeOutcome::Finished { bytes, codec_prop }) => {
+                            let mut guard = state
+                                .best
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard
+                                .as_ref()
+                                .is_none_or(|current| bytes.len() < current.bytes.len())
+                            {
+                                let size = bytes.len();
+                                *guard = Some(BlockChoice {
+                                    codec,
+                                    stored: false,
+                                    filter: filter_flags,
+                                    delta_distance: if filter_flags.delta {
+                                        options.delta_distance
+                                    } else {
+                                        0
+                                    },
+                                    codec_prop,
+                                    bytes,
+                                });
+                                state.limit.store(size, Ordering::Release);
+                            }
+                            outcome.finished = true;
+                        }
+                        Ok(codec::EncodeOutcome::Cancelled) => {
+                            outcome.cancelled = true;
+                        }
+                        Err(error) => {
+                            outcome.error = Some(error);
+                        }
+                    }
+                }
+                outcome
+            }));
+        }
+
+        let mut combined = RoundOutcome::default();
+        for handle in handles {
+            match handle.join() {
+                Ok(outcome) => {
+                    combined.finished |= outcome.finished;
+                    combined.cancelled |= outcome.cancelled;
+                    if combined.error.is_none() {
+                        combined.error = outcome.error;
+                    }
+                }
+                Err(_) => {
+                    combined.error = Some(ArchiveError::Vz("VZ 自动选码工作线程异常终止".into()));
+                }
+            }
+        }
+        combined
+    })
+}
 fn describe_algorithm(options: &VzOptions, blocks: &[CompressedBlockFile]) -> String {
     if options.effective_auto_block_codec() && !blocks.is_empty() {
         let mut unique = Vec::new();
@@ -380,7 +491,11 @@ fn describe_algorithm(options: &VzOptions, blocks: &[CompressedBlockFile]) -> St
             .map(ArchiveCodec::label)
             .collect::<Vec<_>>()
             .join("/");
-        format!("VZ 自动块 · {labels}（{} 块）", blocks.len())
+        format!(
+            "VZ {} 自动块 · {labels}（{} 块）",
+            options.search_preset.label(),
+            blocks.len()
+        )
     } else {
         format!(
             "VZ · {}（{} 块）",
@@ -598,53 +713,130 @@ pub fn recommend_block_size(
     inputs: &[PathBuf],
     options: &VzOptions,
 ) -> Result<VzBlockSizeRecommendation> {
+    let options = options.normalized();
     let entries = collect_inputs(inputs)?;
     let total_raw = planner::total_raw_size_from_inputs(&entries)?;
-    let candidates = planner::candidate_block_sizes(&options.normalized(), total_raw);
+    let candidates = planner::candidate_block_sizes(&options, total_raw);
     let compared_candidates = candidates.len();
     let temp = tempfile::Builder::new()
         .prefix(".voidzip-vz-auto-")
         .tempdir()?;
-    let mut results = Vec::with_capacity(candidates.len());
 
-    for size_mib in candidates {
-        let candidate_options = VzOptions {
-            block_enabled: true,
-            block_size_mib: size_mib,
-            ..options.normalized()
+    let evaluate =
+        |size_mib: u64, eval_options: &VzOptions, tag: &str| -> Result<(u64, u64, usize, usize)> {
+            let candidate_options = VzOptions {
+                block_enabled: true,
+                block_size_mib: size_mib,
+                ..*eval_options
+            }
+            .normalized();
+            let candidate_path = temp.path().join(format!("{tag}-{size_mib}.vz"));
+            let created = create_entry_archive(&entries, &candidate_path, &candidate_options)?;
+            let archive_size = candidate_path.metadata()?.len();
+            std::fs::remove_file(&candidate_path)?;
+            Ok((
+                candidate_options.block_size_mib,
+                archive_size,
+                created.block_count,
+                created.codec_table_bytes,
+            ))
+        };
+
+    // Small candidate sets are verified directly. Larger searches first rank
+    // every size with fast fixed-codec Zstandard archives (still carrying the
+    // real 3-bit table and VZ index), then run the user's full preset on the
+    // best finalist to confirm the exact size.
+    let verify_sizes: Vec<u64> = if candidates.len() <= 1 {
+        candidates
+    } else {
+        let max_screen_block = candidates
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .saturating_mul(1024 * 1024);
+        let proxy_parallel = options
+            .effective_workers(max_screen_block)
+            .min(candidates.len())
+            .max(1);
+        let per_screen_memory = (u64::from(options.memory_mib) / proxy_parallel as u64)
+            .max(u64::from(options::MIN_MEMORY_MIB)) as u32;
+        let per_screen_threads = (u32::from(options.threads) / proxy_parallel as u32).max(1) as u16;
+        let screen_options = VzOptions {
+            auto_block_codec: false,
+            archive_codec: ArchiveCodec::Lzma2,
+            compression_level: options.compression_level.min(6),
+            memory_mib: per_screen_memory,
+            threads: per_screen_threads,
+            ..options
         }
         .normalized();
-        let candidate_path = temp.path().join(format!("candidate-{size_mib}.vz"));
-        let created = create_entry_archive(&entries, &candidate_path, &candidate_options)?;
-        let archive_size = candidate_path.metadata()?.len();
-        std::fs::remove_file(&candidate_path)?;
-        results.push((
-            size_mib,
-            archive_size,
-            created.block_count,
-            created.codec_table_bytes,
-        ));
-    }
+        let mut screened = Vec::with_capacity(candidates.len());
+        let next_screen = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..proxy_parallel {
+                let sender = sender.clone();
+                let next_screen = &next_screen;
+                let candidates = &candidates;
+                let evaluate = &evaluate;
+                let screen_options = &screen_options;
+                scope.spawn(move || {
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loop {
+                            let index = next_screen.fetch_add(1, Ordering::Relaxed);
+                            let Some(&size_mib) = candidates.get(index) else {
+                                break;
+                            };
+                            let result = evaluate(size_mib, screen_options, "screen")
+                                .map(|(size, archive_size, _, _)| (size, archive_size));
+                            let failed = result.is_err();
+                            let _ = sender.send(result);
+                            if failed {
+                                break;
+                            }
+                        }
+                    }))
+                    .is_err();
+                    if panicked {
+                        let _ = sender.send(Err(ArchiveError::Vz(
+                            "VZ 自动块大小筛选线程异常终止".into(),
+                        )));
+                    }
+                });
+            }
+        });
+        drop(sender);
+        for result in receiver {
+            screened.push(result?);
+        }
+        screened.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)));
+        screened
+            .into_iter()
+            .take(1)
+            .map(|(size_mib, _)| size_mib)
+            .collect()
+    };
 
-    let max_size = results
-        .iter()
-        .map(|(_, size, _, _)| *size)
-        .max()
-        .unwrap_or(0);
-    let (block_size_mib, archive_size, block_count, codec_table_bytes) = results
+    let verified_candidates = verify_sizes.len();
+    let mut verified = Vec::with_capacity(verified_candidates);
+    for size_mib in verify_sizes {
+        verified.push(evaluate(size_mib, &options, "verify")?);
+    }
+    let (block_size_mib, archive_size, block_count, codec_table_bytes) = verified
         .into_iter()
         .min_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)))
         .ok_or_else(|| ArchiveError::Vz("没有可用的 VZ 块大小候选".into()))?;
+
     Ok(VzBlockSizeRecommendation {
         block_size_mib,
         archive_size,
         block_count,
         codec_table_bytes,
         compared_candidates,
-        saved_bytes: max_size.saturating_sub(archive_size),
+        verified_candidates,
     })
 }
-
 fn restore_modified_time(path: &Path, unix_seconds: i64) {
     let Ok(seconds) = u64::try_from(unix_seconds) else {
         return;
@@ -854,6 +1046,98 @@ mod tests {
     }
 
     #[test]
+    fn vz_search_presets_round_trip_and_record_header_choice() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("preset.txt");
+        let data = b"voidzip search preset data ".repeat(2048);
+        std::fs::write(&source, &data).unwrap();
+        for preset in [
+            VzSearchPreset::Top2,
+            VzSearchPreset::Top4,
+            VzSearchPreset::Full,
+        ] {
+            let archive = temp.path().join(format!("preset-{}.vz", preset.label()));
+            let options = VzOptions {
+                block_enabled: true,
+                block_size_mib: 1,
+                solid_data_size_mib: 1,
+                auto_block_codec: true,
+                search_preset: preset,
+                compression_level: 1,
+                dictionary_size_mib: 1,
+                ppmd_order: 6,
+                threads: 4,
+                memory_mib: 256,
+                ..VzOptions::default()
+            };
+            let report =
+                create_archive_with_options(std::slice::from_ref(&source), &archive, &options)
+                    .unwrap();
+            assert!(report.algorithm.contains(preset.label()));
+
+            let bytes = std::fs::read(&archive).unwrap();
+            let header = parse_archive_header(&bytes[..HEADER_LEN], bytes.len() as u64).unwrap();
+            let index = decode_index(
+                &bytes[header.index_offset as usize..],
+                &header,
+                bytes.len() as u64,
+            )
+            .unwrap();
+            assert_eq!(index.options.search_preset, preset);
+            assert_eq!(index.blocks.len(), 1);
+            assert!(preset.codecs().contains(&index.blocks[0].codec));
+
+            let output = temp.path().join(format!("preset-out-{}", preset.label()));
+            extract_archive(&archive, &output).unwrap();
+            assert_eq!(std::fs::read(output.join("preset.txt")).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn vz_auto_selection_falls_back_to_stored_for_incompressible_data() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("random.bin");
+        let mut state = 0x1234_5678_u32;
+        let data: Vec<u8> = (0..65_536)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        std::fs::write(&source, &data).unwrap();
+        let archive = temp.path().join("stored.vz");
+        let options = VzOptions {
+            block_enabled: true,
+            block_size_mib: 1,
+            solid_data_size_mib: 1,
+            auto_block_codec: true,
+            search_preset: VzSearchPreset::Top4,
+            compression_level: 1,
+            dictionary_size_mib: 1,
+            threads: 4,
+            memory_mib: 256,
+            ..VzOptions::default()
+        };
+        create_archive_with_options(std::slice::from_ref(&source), &archive, &options).unwrap();
+
+        let bytes = std::fs::read(&archive).unwrap();
+        let header = parse_archive_header(&bytes[..HEADER_LEN], bytes.len() as u64).unwrap();
+        let index = decode_index(
+            &bytes[header.index_offset as usize..],
+            &header,
+            bytes.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(index.blocks.len(), 1);
+        assert!(index.blocks[0].stored);
+
+        let output = temp.path().join("stored-out");
+        extract_archive(&archive, &output).unwrap();
+        assert_eq!(std::fs::read(output.join("random.bin")).unwrap(), data);
+    }
+    #[test]
     fn auto_block_size_recommendation_compares_candidates_and_table_bytes() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("data.txt");
@@ -870,6 +1154,9 @@ mod tests {
         assert!(recommendation.archive_size > 0);
         assert!(recommendation.block_count >= 1);
         assert!(recommendation.compared_candidates >= 2);
+        assert!(recommendation.verified_candidates >= 1);
+        assert!(recommendation.verified_candidates <= 1);
+        assert!(recommendation.compared_candidates >= recommendation.verified_candidates);
         assert_eq!(
             recommendation.codec_table_bytes,
             (recommendation.block_count * 3).div_ceil(8)

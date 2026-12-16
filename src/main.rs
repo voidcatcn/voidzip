@@ -250,18 +250,19 @@ impl AppState {
                 self.vz_options.block_enabled = true;
                 self.vz_options.block_size_mib = recommendation.block_size_mib;
                 self.vz_block_size_note = Some(format!(
-                    "已比较 {} 个候选 · {} 块 · 3-bit 算法表 {} B · 比最差候选少 {}",
+                    "快速筛选 {} 个 · 精确复核 {} 个 · {} 块 · 3-bit 算法表 {} B",
                     recommendation.compared_candidates,
+                    recommendation.verified_candidates,
                     recommendation.block_count,
                     recommendation.codec_table_bytes,
-                    format_bytes(recommendation.saved_bytes)
                 ));
                 self.message = Some(Message::success(format!(
-                    "自动块大小：{} MiB（总大小 {}，算法表 {} B，较最差少 {}）",
+                    "自动块大小：{} MiB（筛选 {} / 复核 {}，总大小 {}，算法表 {} B）",
                     recommendation.block_size_mib,
+                    recommendation.compared_candidates,
+                    recommendation.verified_candidates,
                     format_bytes(recommendation.archive_size),
                     recommendation.codec_table_bytes,
-                    format_bytes(recommendation.saved_bytes)
                 )));
             }
             Err(error) => {
@@ -1960,7 +1961,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
 
     let strategy = if vz_selected {
         if vz_auto_blocks {
-            "自动块选码".into()
+            format!("{} 自动选码", state.vz_options.search_preset.label())
         } else {
             state.vz_options.archive_codec.label().into()
         }
@@ -2516,13 +2517,31 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
                 key: "create-vz-auto-codec",
                 role: "switch",
                 title: "每块自动选最高压缩率",
-                detail: "逐块试压 8 种算法；关闭后使用打包算法",
+                detail: "按预设并发试压；关闭后使用打包算法",
                 selected: options.auto_block_codec,
                 enabled: block_enabled && !busy,
             },
             dark,
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.auto_block_codec = !state.vz_options.auto_block_codec;
+                state.vz_block_size_note = None;
+            },
+        ))
+        .child(stepper_control_row(
+            "create-vz-search-preset",
+            "自动选码预设",
+            "TOP2 快 / TOP4 默认 / 全量 8 算法",
+            step_visual(
+                options.search_preset.label(),
+                dark,
+                block_enabled && options.auto_block_codec && !busy,
+            ),
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.vz_options.search_preset = state.vz_options.search_preset.previous();
+                state.vz_block_size_note = None;
+            },
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.vz_options.search_preset = state.vz_options.search_preset.next();
                 state.vz_block_size_note = None;
             },
         ));
@@ -2643,13 +2662,31 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
                 key: "vz-auto-block-codec",
                 role: "switch",
                 title: "每块自动选最高压缩率",
-                detail: "逐块试压 Zstd、LZMA、LZMA2、DEFLATE、Brotli、LZ4、Snappy、PPMd",
+                detail: "按预设并发试压，候选输出超过当前最优时立即中止；关闭后使用打包算法",
                 selected: options.auto_block_codec,
                 enabled: block_enabled,
             },
             dark,
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.auto_block_codec = !state.vz_options.auto_block_codec;
+                state.vz_block_size_note = None;
+            },
+        ))
+        .child(stepper_control_row(
+            "vz-search-preset",
+            "自动选码预设",
+            "TOP2: LZMA2 + Brotli；TOP4: 再加 LZMA + PPMd；全量: 全部 8 种",
+            step_visual(
+                options.search_preset.label(),
+                dark,
+                options.auto_block_codec,
+            ),
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.vz_options.search_preset = state.vz_options.search_preset.previous();
+                state.vz_block_size_note = None;
+            },
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.vz_options.search_preset = state.vz_options.search_preset.next();
                 state.vz_block_size_note = None;
             },
         ))
@@ -3345,12 +3382,12 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
     let workers = options.effective_workers(raw_bound);
     let block_policy = if options.block_enabled {
         if options.auto_block_codec {
-            "自动选码"
+            format!("{} 并发选码", options.search_preset.label())
         } else {
-            "固定算法"
+            "固定算法".into()
         }
     } else {
-        "关闭块"
+        "关闭块".into()
     };
     let filter_summary = match (options.bcj2_auto, options.delta_auto) {
         (true, true) => "BCJ2 + Delta",
@@ -3375,7 +3412,17 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
             dark,
             !options.block_enabled || !options.auto_block_codec,
         ))
-        .child(info_line("块策略", block_policy.into(), dark, true))
+        .child(info_line("块策略", block_policy, dark, true))
+        .child(info_line(
+            "自动预设",
+            format!(
+                "{} · {} 候选",
+                options.search_preset.label(),
+                options.search_preset.codecs().len()
+            ),
+            dark,
+            options.block_enabled && options.auto_block_codec,
+        ))
         .child(info_line(
             "块大小",
             if options.block_enabled {
@@ -4081,6 +4128,7 @@ mod tests {
         assert_within(&runtime, "create-confirm", "build-settings");
         assert_within(&runtime, "create-footer-note", "build-settings");
         assert!(runtime.find("vz-auto-size").is_some());
+        assert!(runtime.find("create-vz-search-preset").is_some());
         assert!(runtime.find("open-vz-settings").is_some());
 
         runtime.update(|state, _| {
@@ -4163,17 +4211,30 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
         assert_eq!(runtime.state.settings_tab, SettingsTab::Vz);
+        assert_eq!(
+            runtime.state.vz_options.search_preset,
+            voidzip::archive::VzSearchPreset::Top4
+        );
+
+        let (x, y) = runtime.find("vz-search-preset-inc").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0 / 60.0);
+        assert_eq!(
+            runtime.state.vz_options.search_preset,
+            voidzip::archive::VzSearchPreset::Full
+        );
 
         let (x, y) = runtime.find("vz-block-enabled").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        runtime.frame(3.0 / 60.0);
+        runtime.frame(4.0 / 60.0);
         assert!(!runtime.state.vz_options.block_enabled);
 
         let (x, y) = runtime.find("vz-settings-apply").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        runtime.frame(4.0 / 60.0);
+        runtime.frame(5.0 / 60.0);
         assert_eq!(
             runtime.state.vz_options_saved,
             runtime.state.vz_options.normalized()
@@ -4193,6 +4254,7 @@ mod tests {
         assert_eq!(runtime.state.create_format, ArchiveFormat::Vz);
         assert!(runtime.find("vz-auto-size").is_some());
         assert!(runtime.find("create-vz-block").is_some());
+        assert!(runtime.find("create-vz-search-preset").is_some());
     }
 
     #[test]
