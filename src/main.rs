@@ -250,18 +250,16 @@ impl AppState {
                 self.vz_options.block_enabled = true;
                 self.vz_options.block_size_mib = recommendation.block_size_mib;
                 self.vz_block_size_note = Some(format!(
-                    "快速筛选 {} 个 · 精确复核 {} 个 · {} 块 · 3-bit 算法表 {} B",
+                    "并行筛选 {} 个候选 · {} 块 · 3-bit 算法表 {} B",
                     recommendation.compared_candidates,
-                    recommendation.verified_candidates,
                     recommendation.block_count,
                     recommendation.codec_table_bytes,
                 ));
                 self.message = Some(Message::success(format!(
-                    "自动块大小：{} MiB（筛选 {} / 复核 {}，总大小 {}，算法表 {} B）",
+                    "自动块大小：{} MiB（筛选 {} 个候选，代理体积 {}，算法表 {} B）",
                     recommendation.block_size_mib,
                     recommendation.compared_candidates,
-                    recommendation.verified_candidates,
-                    format_bytes(recommendation.archive_size),
+                    format_bytes(recommendation.screened_archive_size),
                     recommendation.codec_table_bytes,
                 )));
             }

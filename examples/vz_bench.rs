@@ -123,10 +123,9 @@ fn main() -> ExitCode {
         recommendation.compared_candidates
     );
     println!(
-        "verified_block_sizes={}",
-        recommendation.verified_candidates
+        "screened_proxy_archive_bytes={}",
+        recommendation.screened_archive_size
     );
-    println!("recommended_archive_bytes={}", recommendation.archive_size);
     println!("block_count={}", recommendation.block_count);
     println!("codec_table_bytes={}", recommendation.codec_table_bytes);
 

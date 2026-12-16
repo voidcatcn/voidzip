@@ -35,11 +35,10 @@ pub use options::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VzBlockSizeRecommendation {
     pub block_size_mib: u64,
-    pub archive_size: u64,
+    pub screened_archive_size: u64,
     pub block_count: usize,
     pub codec_table_bytes: usize,
     pub compared_candidates: usize,
-    pub verified_candidates: usize,
 }
 
 struct CompressedBlockFile {
@@ -202,7 +201,7 @@ fn compress_blocks(
         parallel_limit.min(plan.blocks.len().max(1))
     };
     let candidate_threads = if auto_codec {
-        (parallel_limit / worker_count).max(1).min(candidate_count)
+        (parallel_limit / worker_count).max(1)
     } else {
         1
     };
@@ -319,44 +318,43 @@ fn choose_block_compression(
     };
     let filters = filter::filter_candidates(options, hints);
     let raw_len = raw.len();
+
+    let mut last_error: Option<ArchiveError> = None;
+    let mut filtered_inputs: Vec<(filter::FilterFlags, Option<Vec<u8>>)> =
+        Vec::with_capacity(filters.len());
+    for filter_flags in filters {
+        if filter_flags.is_none() {
+            filtered_inputs.push((filter_flags, None));
+        } else {
+            match filter::apply_filters(&raw, filter_flags, options.delta_distance) {
+                Ok(data) => filtered_inputs.push((filter_flags, Some(data))),
+                Err(error) => last_error = Some(error),
+            }
+        }
+    }
+
+    let mut tasks = Vec::with_capacity(filtered_inputs.len() * codecs.len());
+    for (filter_flags, filtered) in &filtered_inputs {
+        let input = filtered.as_deref().unwrap_or(&raw);
+        for &codec in &codecs {
+            tasks.push(CandidateTask {
+                codec,
+                filter: *filter_flags,
+                delta_distance: if filter_flags.delta {
+                    options.delta_distance
+                } else {
+                    0
+                },
+                input,
+            });
+        }
+    }
+
     let state = SelectionState {
         best: Mutex::new(None),
         limit: Arc::new(AtomicUsize::new(raw_len.max(1))),
     };
-    let mut last_error: Option<ArchiveError> = None;
-    let mut any_non_error = false;
-
-    for filter_flags in filters {
-        let filtered = if filter_flags.is_none() {
-            None
-        } else {
-            match filter::apply_filters(&raw, filter_flags, options.delta_distance) {
-                Ok(data) => Some(data),
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
-                }
-            }
-        };
-        let input = filtered.as_deref().unwrap_or(&raw);
-        let outcome = run_codec_round(
-            input,
-            filter_flags,
-            &codecs,
-            options,
-            candidate_threads,
-            intra_workers,
-            &state,
-        );
-        any_non_error |= outcome.finished || outcome.cancelled;
-        if let Some(error) = outcome.error {
-            if filter_flags.is_none() && !auto_codec {
-                return Err(error);
-            }
-            last_error = Some(error);
-        }
-    }
-
+    let outcome = run_candidate_tasks(&tasks, options, candidate_threads, intra_workers, &state);
     let best = state
         .best
         .lock()
@@ -365,7 +363,10 @@ fn choose_block_compression(
     if let Some(best) = best {
         return Ok(best);
     }
-    if !any_non_error && let Some(error) = last_error {
+    if !outcome.finished
+        && !outcome.cancelled
+        && let Some(error) = outcome.error.or(last_error)
+    {
         return Err(error);
     }
 
@@ -386,6 +387,14 @@ struct SelectionState {
     limit: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Copy)]
+struct CandidateTask<'a> {
+    codec: ArchiveCodec,
+    filter: filter::FilterFlags,
+    delta_distance: u16,
+    input: &'a [u8],
+}
+
 #[derive(Default)]
 struct RoundOutcome {
     finished: bool,
@@ -393,31 +402,29 @@ struct RoundOutcome {
     error: Option<ArchiveError>,
 }
 
-fn run_codec_round(
-    input: &[u8],
-    filter_flags: filter::FilterFlags,
-    codecs: &[ArchiveCodec],
+fn run_candidate_tasks(
+    tasks: &[CandidateTask<'_>],
     options: &VzOptions,
     candidate_threads: usize,
     intra_workers: usize,
     state: &SelectionState,
 ) -> RoundOutcome {
-    let workers = candidate_threads.min(codecs.len()).max(1);
-    let next_codec = AtomicUsize::new(0);
+    let workers = candidate_threads.min(tasks.len()).max(1);
+    let next_task = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            let next_codec = &next_codec;
+            let next_task = &next_task;
             handles.push(scope.spawn(move || -> RoundOutcome {
                 let mut outcome = RoundOutcome::default();
                 loop {
-                    let index = next_codec.fetch_add(1, Ordering::Relaxed);
-                    let Some(&codec) = codecs.get(index) else {
+                    let index = next_task.fetch_add(1, Ordering::Relaxed);
+                    let Some(&task) = tasks.get(index) else {
                         break;
                     };
                     match codec::encode_with_limit(
-                        codec,
-                        input,
+                        task.codec,
+                        task.input,
                         options,
                         intra_workers,
                         Arc::clone(&state.limit),
@@ -433,14 +440,10 @@ fn run_codec_round(
                             {
                                 let size = bytes.len();
                                 *guard = Some(BlockChoice {
-                                    codec,
+                                    codec: task.codec,
                                     stored: false,
-                                    filter: filter_flags,
-                                    delta_distance: if filter_flags.delta {
-                                        options.delta_distance
-                                    } else {
-                                        0
-                                    },
+                                    filter: task.filter,
+                                    delta_distance: task.delta_distance,
                                     codec_prop,
                                     bytes,
                                 });
@@ -716,126 +719,191 @@ pub fn recommend_block_size(
     let options = options.normalized();
     let entries = collect_inputs(inputs)?;
     let total_raw = planner::total_raw_size_from_inputs(&entries)?;
-    let candidates = planner::candidate_block_sizes(&options, total_raw);
-    let compared_candidates = candidates.len();
+    let mut candidates = planner::candidate_block_sizes(&options, total_raw);
     let temp = tempfile::Builder::new()
         .prefix(".voidzip-vz-auto-")
         .tempdir()?;
+    let max_screen_block = candidates
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .saturating_mul(1024 * 1024);
+    let proxy_parallel = options
+        .effective_workers(max_screen_block)
+        .min(candidates.len())
+        .max(1);
+    let per_screen_memory = (u64::from(options.memory_mib) / proxy_parallel as u64)
+        .max(u64::from(options::MIN_MEMORY_MIB)) as u32;
+    let per_screen_threads = (u32::from(options.threads) / proxy_parallel as u32).max(1) as u16;
+    let screen_options = VzOptions {
+        auto_block_codec: false,
+        archive_codec: ArchiveCodec::Lzma2,
+        compression_level: options.compression_level.min(6),
+        memory_mib: per_screen_memory,
+        threads: per_screen_threads,
+        ..options
+    }
+    .normalized();
 
-    let evaluate =
-        |size_mib: u64, eval_options: &VzOptions, tag: &str| -> Result<(u64, u64, usize, usize)> {
-            let candidate_options = VzOptions {
-                block_enabled: true,
-                block_size_mib: size_mib,
-                ..*eval_options
-            }
-            .normalized();
-            let candidate_path = temp.path().join(format!("{tag}-{size_mib}.vz"));
-            let created = create_entry_archive(&entries, &candidate_path, &candidate_options)?;
-            let archive_size = candidate_path.metadata()?.len();
-            std::fs::remove_file(&candidate_path)?;
-            Ok((
-                candidate_options.block_size_mib,
-                archive_size,
-                created.block_count,
-                created.codec_table_bytes,
-            ))
-        };
-
-    // Small candidate sets are verified directly. Larger searches first rank
-    // every size with fast fixed-codec Zstandard archives (still carrying the
-    // real 3-bit table and VZ index), then run the user's full preset on the
-    // best finalist to confirm the exact size.
-    let verify_sizes: Vec<u64> = if candidates.len() <= 1 {
-        candidates
+    let initial_candidates = candidates.clone();
+    let mut screened = evaluate_block_size_candidates(
+        &entries,
+        temp.path(),
+        &candidates,
+        &screen_options,
+        proxy_parallel,
+    )?;
+    screened.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)));
+    let initial_result = *screened
+        .first()
+        .ok_or_else(|| ArchiveError::Vz("没有可用的 VZ 块大小筛选结果".into()))?;
+    let initial_best = initial_result.0;
+    // LZMA2 proxy differences below 0.1% are codec-mix noise: a refined split
+    // can look slightly better under LZMA2 while the full TOP4 preset favors
+    // the original power-of-two boundary. Require a clear gain before moving.
+    let required_refinement_gain = (initial_result.1 / 1024).max(4096);
+    let initial_position = initial_candidates
+        .iter()
+        .position(|size| *size == initial_best)
+        .unwrap_or(0);
+    let lower_neighbor = if initial_position > 0 {
+        initial_candidates[initial_position - 1]
     } else {
-        let max_screen_block = candidates
+        1
+    };
+    let upper_neighbor = initial_candidates
+        .get(initial_position + 1)
+        .copied()
+        .unwrap_or(initial_best);
+    let upper_limit = initial_candidates
+        .last()
+        .copied()
+        .unwrap_or(1)
+        .min(
+            options
+                .solid_data_size_mib
+                .clamp(1, options::MAX_SOLID_SIZE_MIB),
+        )
+        .min(options::MAX_BLOCK_SIZE_MIB);
+
+    let mut refined_sizes = Vec::new();
+    for delta in [-4_i64, -2, -1, 1, 2, 4] {
+        let Some(candidate) = initial_best.checked_add_signed(delta) else {
+            continue;
+        };
+        if candidate >= 1 && candidate <= upper_limit && !candidates.contains(&candidate) {
+            refined_sizes.push(candidate);
+        }
+    }
+    if initial_best > lower_neighbor + 1 {
+        refined_sizes.push((lower_neighbor + initial_best) / 2);
+    }
+    if upper_neighbor > initial_best + 1 {
+        refined_sizes.push((initial_best + upper_neighbor) / 2);
+    }
+    refined_sizes.retain(|size| *size >= 1 && *size <= upper_limit && !candidates.contains(size));
+    refined_sizes.sort_unstable();
+    refined_sizes.dedup();
+
+    let mut chosen = initial_result;
+    if !refined_sizes.is_empty() {
+        candidates.extend(refined_sizes.iter().copied());
+        let refined = evaluate_block_size_candidates(
+            &entries,
+            temp.path(),
+            &refined_sizes,
+            &screen_options,
+            proxy_parallel,
+        )?;
+        if let Some(refined_best) = refined
             .iter()
             .copied()
-            .max()
-            .unwrap_or(1)
-            .saturating_mul(1024 * 1024);
-        let proxy_parallel = options
-            .effective_workers(max_screen_block)
-            .min(candidates.len())
-            .max(1);
-        let per_screen_memory = (u64::from(options.memory_mib) / proxy_parallel as u64)
-            .max(u64::from(options::MIN_MEMORY_MIB)) as u32;
-        let per_screen_threads = (u32::from(options.threads) / proxy_parallel as u32).max(1) as u16;
-        let screen_options = VzOptions {
-            auto_block_codec: false,
-            archive_codec: ArchiveCodec::Lzma2,
-            compression_level: options.compression_level.min(6),
-            memory_mib: per_screen_memory,
-            threads: per_screen_threads,
-            ..options
+            .min_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)))
+            && refined_best.1.saturating_add(required_refinement_gain) <= initial_result.1
+        {
+            chosen = refined_best;
         }
-        .normalized();
-        let mut screened = Vec::with_capacity(candidates.len());
-        let next_screen = AtomicUsize::new(0);
-        let (sender, receiver) = mpsc::channel();
-        std::thread::scope(|scope| {
-            for _ in 0..proxy_parallel {
-                let sender = sender.clone();
-                let next_screen = &next_screen;
-                let candidates = &candidates;
-                let evaluate = &evaluate;
-                let screen_options = &screen_options;
-                scope.spawn(move || {
-                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        loop {
-                            let index = next_screen.fetch_add(1, Ordering::Relaxed);
-                            let Some(&size_mib) = candidates.get(index) else {
-                                break;
-                            };
-                            let result = evaluate(size_mib, screen_options, "screen")
-                                .map(|(size, archive_size, _, _)| (size, archive_size));
-                            let failed = result.is_err();
-                            let _ = sender.send(result);
-                            if failed {
-                                break;
-                            }
-                        }
-                    }))
-                    .is_err();
-                    if panicked {
-                        let _ = sender.send(Err(ArchiveError::Vz(
-                            "VZ 自动块大小筛选线程异常终止".into(),
-                        )));
-                    }
-                });
-            }
-        });
-        drop(sender);
-        for result in receiver {
-            screened.push(result?);
-        }
-        screened.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)));
-        screened
-            .into_iter()
-            .take(1)
-            .map(|(size_mib, _)| size_mib)
-            .collect()
-    };
-
-    let verified_candidates = verify_sizes.len();
-    let mut verified = Vec::with_capacity(verified_candidates);
-    for size_mib in verify_sizes {
-        verified.push(evaluate(size_mib, &options, "verify")?);
     }
-    let (block_size_mib, archive_size, block_count, codec_table_bytes) = verified
-        .into_iter()
-        .min_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)))
-        .ok_or_else(|| ArchiveError::Vz("没有可用的 VZ 块大小候选".into()))?;
 
+    build_block_size_recommendation(chosen, candidates.len())
+}
+
+fn build_block_size_recommendation(
+    result: (u64, u64, usize, usize),
+    compared_candidates: usize,
+) -> Result<VzBlockSizeRecommendation> {
+    let (block_size_mib, screened_archive_size, block_count, codec_table_bytes) = result;
     Ok(VzBlockSizeRecommendation {
         block_size_mib,
-        archive_size,
+        screened_archive_size,
         block_count,
         codec_table_bytes,
         compared_candidates,
-        verified_candidates,
     })
+}
+fn evaluate_block_size_candidates(
+    entries: &[InputEntry],
+    temp_path: &Path,
+    sizes: &[u64],
+    screen_options: &VzOptions,
+    proxy_parallel: usize,
+) -> Result<Vec<(u64, u64, usize, usize)>> {
+    let workers = proxy_parallel.min(sizes.len()).max(1);
+    let next_candidate = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let next_candidate = &next_candidate;
+            scope.spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let index = next_candidate.fetch_add(1, Ordering::Relaxed);
+                        let Some(&size_mib) = sizes.get(index) else {
+                            break;
+                        };
+                        let candidate_options = VzOptions {
+                            block_enabled: true,
+                            block_size_mib: size_mib,
+                            ..*screen_options
+                        }
+                        .normalized();
+                        let candidate_path = temp_path.join(format!("screen-{size_mib}.vz"));
+                        let result =
+                            create_entry_archive(entries, &candidate_path, &candidate_options)
+                                .and_then(|created| {
+                                    let archive_size = candidate_path.metadata()?.len();
+                                    std::fs::remove_file(&candidate_path)?;
+                                    Ok((
+                                        candidate_options.block_size_mib,
+                                        archive_size,
+                                        created.block_count,
+                                        created.codec_table_bytes,
+                                    ))
+                                });
+                        let failed = result.is_err();
+                        let _ = sender.send(result);
+                        if failed {
+                            break;
+                        }
+                    }
+                }))
+                .is_err();
+                if panicked {
+                    let _ = sender.send(Err(ArchiveError::Vz(
+                        "VZ 自动块大小筛选线程异常终止".into(),
+                    )));
+                }
+            });
+        }
+    });
+    drop(sender);
+    let mut results = Vec::with_capacity(sizes.len());
+    for result in receiver {
+        results.push(result?);
+    }
+    Ok(results)
 }
 fn restore_modified_time(path: &Path, unix_seconds: i64) {
     let Ok(seconds) = u64::try_from(unix_seconds) else {
@@ -1151,12 +1219,10 @@ mod tests {
         };
         let recommendation = recommend_block_size(&[file], &options).unwrap();
         assert!(recommendation.block_size_mib >= 1);
-        assert!(recommendation.archive_size > 0);
+        assert!(recommendation.screened_archive_size > 0);
         assert!(recommendation.block_count >= 1);
         assert!(recommendation.compared_candidates >= 2);
-        assert!(recommendation.verified_candidates >= 1);
-        assert!(recommendation.verified_candidates <= 1);
-        assert!(recommendation.compared_candidates >= recommendation.verified_candidates);
+
         assert_eq!(
             recommendation.codec_table_bytes,
             (recommendation.block_count * 3).div_ceil(8)
