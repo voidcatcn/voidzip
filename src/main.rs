@@ -24,6 +24,9 @@ use voidzip::archive::{
 use voidzip::cli;
 
 const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
+const SIDE_PANEL_WIDTH: f32 = 286.0;
+const DROP_ZONE_WIDTH: f32 = 392.0;
+const PANEL_CORNERS: [f32; 4] = [16.0, 5.0, 16.0, 5.0];
 
 static ARROW_DOWN_ICON: Icon = Icon {
     name: "arrow-down",
@@ -204,6 +207,7 @@ impl AppState {
         }
         if added > 0 {
             self.screen = Screen::Create;
+            self.vz_block_size_note = None;
             self.message = Some(Message::info(format!("已添加 {added} 个项目")));
         }
     }
@@ -757,7 +761,7 @@ fn palette(dark: bool) -> Palette {
             line_strong: oklcha(1.0, 0.0, 0.0, 0.12),
             text: oklch(0.945, 0.003, 255.0),
             text_soft: oklch(0.76, 0.006, 255.0),
-            text_muted: oklch(0.60, 0.007, 255.0),
+            text_muted: oklch(0.65, 0.007, 255.0),
             accent: oklch(0.76, 0.135, 68.0),
             accent_text: oklch(0.19, 0.012, 60.0),
             success: oklch(0.74, 0.105, 150.0),
@@ -773,7 +777,7 @@ fn palette(dark: bool) -> Palette {
             line_strong: oklcha(0.2, 0.01, 255.0, 0.2),
             text: oklch(0.22, 0.008, 255.0),
             text_soft: oklch(0.43, 0.01, 255.0),
-            text_muted: oklch(0.52, 0.009, 255.0),
+            text_muted: oklch(0.50, 0.009, 255.0),
             accent: oklch(0.55, 0.14, 62.0),
             accent_text: Color::WHITE,
             success: oklch(0.49, 0.11, 150.0),
@@ -991,6 +995,7 @@ fn nav_tab(
         .key(key)
         .role("button")
         .label(label)
+        .checked(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .items_center()
@@ -1014,12 +1019,17 @@ fn nav_tab(
                 .h(2.0)
                 .fill(if active { p.accent } else { Color::TRANSPARENT }),
         )
-        .on_press(move |state: &mut AppState, _tx: &mut Tx| state.screen = target)
+        .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+            if target == Screen::Settings {
+                state.vz_block_size_note = None;
+            }
+            state.screen = target;
+        })
 }
 
 fn top_bar(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
-    row()
+    let mut bar = row()
         .key("top-bar")
         .w_full()
         .h(62.0)
@@ -1063,8 +1073,9 @@ fn top_bar(state: &AppState, dark: bool) -> El {
             dark,
             state.busy,
             |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
-        ))
-        .child(primary_button(
+        ));
+    if state.screen != Screen::Create {
+        bar = bar.child(secondary_button(
             "new-archive-top",
             "新建压缩包",
             dark,
@@ -1072,7 +1083,9 @@ fn top_bar(state: &AppState, dark: bool) -> El {
             |state: &mut AppState, _tx: &mut Tx| {
                 state.screen = Screen::Create;
             },
-        ))
+        ));
+    }
+    bar
 }
 
 fn skeleton(width: f32, height: f32, radius: f32, dark: bool) -> El {
@@ -1113,13 +1126,13 @@ fn loading_browse(dark: bool) -> El {
         );
 
     let right = col()
-        .w(392.0)
+        .w(DROP_ZONE_WIDTH)
         .h_full()
         .min_h(0.0)
         .padding(22.0)
         .gap(14.0)
         .fill(p.panel)
-        .corners([16.0, 5.0, 16.0, 5.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line_strong)
         .child(
             row()
@@ -1174,6 +1187,21 @@ fn error_banner(message: &Message, dark: bool) -> El {
                 .color(p.text)
                 .grow(1.0)
                 .max_lines(2),
+        )
+        .child(
+            el().key("dismiss-error")
+                .role("button")
+                .label("关闭错误提示")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(26.0, 26.0)
+                .radius(5.0)
+                .center()
+                .hover(p.text.alpha(0.06))
+                .press(p.text.alpha(0.1))
+                .focus_ring(1.5, 2.0, p.accent.alpha(0.55))
+                .child(icon(&CLOSE_ICON, 14.0).color(p.text_muted))
+                .on_press(|state: &mut AppState, _tx: &mut Tx| state.message = None),
         )
 }
 
@@ -1238,82 +1266,81 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                 .child(meta_block("安全解压", "路径穿越校验", dark)),
         );
 
-    let drop_zone = col()
-        .key("drop-zone")
-        .role("group")
-        .label("压缩包拖放区域")
-        .w(392.0)
-        .h_full()
-        .min_h(420.0)
-        .padding(22.0)
-        .gap(14.0)
-        .fill(if drop_active {
-            p.accent.alpha(0.09)
-        } else {
-            p.panel
-        })
-        .corners([16.0, 5.0, 16.0, 5.0])
-        .border(
-            if drop_active { 1.5 } else { 1.0 },
-            if drop_active { p.accent } else { p.line_strong },
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(el().grow(1.0))
-                .child(badge("ZIP / 7Z / RAR", p.accent, dark)),
-        )
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .gap(14.0)
-                .child(
-                    el().size(108.0, 108.0)
-                        .radius(54.0)
-                        .border(1.0, p.accent.alpha(0.45))
-                        .center()
-                        .child(
-                            el().size(68.0, 68.0)
-                                .corners([14.0, 4.0, 14.0, 4.0])
-                                .fill(p.accent.alpha(0.11))
-                                .border(1.0, p.accent.alpha(0.28))
-                                .center()
-                                .child(icon(&ARROW_DOWN_ICON, 28.0).color(p.accent)),
-                        ),
-                )
-                .child(heading_text("拖入压缩包", 25.0, p.text))
-                .child(small_text(
-                    "也可以点击按钮选择文件",
-                    11.5,
-                    420.0,
-                    p.text_soft,
-                ))
-                .child(small_text(
-                    "浏览内容或解压到独立目录",
-                    11.5,
-                    420.0,
-                    p.text_soft,
-                ))
-                .child(primary_button(
-                    "pick-archive-drop",
-                    "选择压缩包",
-                    dark,
-                    false,
-                    |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(micro_text("CTRL / CMD + O", p.text_muted))
-                .child(el().grow(1.0))
-                .child(micro_text("不上传", p.text_muted)),
-        );
+    let drop_zone =
+        col()
+            .key("drop-zone")
+            .role("group")
+            .label("压缩包拖放区域")
+            .w(DROP_ZONE_WIDTH)
+            .h_full()
+            .min_h(420.0)
+            .padding(22.0)
+            .gap(14.0)
+            .fill(if drop_active {
+                p.accent.alpha(0.09)
+            } else {
+                p.panel
+            })
+            .corners(PANEL_CORNERS)
+            .border(
+                if drop_active { 1.5 } else { 1.0 },
+                if drop_active { p.accent } else { p.line_strong },
+            )
+            .child(
+                row().w_full().items_center().child(el().grow(1.0)).child(
+                    badge("ZIP / 7Z / RAR / VZ", p.accent, dark).key("supported-formats-badge"),
+                ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .gap(14.0)
+                    .child(
+                        el().size(108.0, 108.0)
+                            .radius(54.0)
+                            .border(1.0, p.accent.alpha(0.45))
+                            .center()
+                            .child(
+                                el().size(68.0, 68.0)
+                                    .corners([14.0, 4.0, 14.0, 4.0])
+                                    .fill(p.accent.alpha(0.11))
+                                    .border(1.0, p.accent.alpha(0.28))
+                                    .center()
+                                    .child(icon(&ARROW_DOWN_ICON, 28.0).color(p.accent)),
+                            ),
+                    )
+                    .child(heading_text("拖入压缩包", 25.0, p.text))
+                    .child(small_text(
+                        "也可以点击下方按钮选择压缩包",
+                        11.5,
+                        420.0,
+                        p.text_soft,
+                    ))
+                    .child(small_text(
+                        "浏览内容，或解压到独立目录",
+                        11.5,
+                        420.0,
+                        p.text_soft,
+                    ))
+                    .child(secondary_button(
+                        "pick-archive-drop",
+                        "选择压缩包",
+                        dark,
+                        false,
+                        |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(micro_text("CTRL / CMD + O", p.text_muted))
+                    .child(el().grow(1.0))
+                    .child(micro_text("不上传", p.text_muted)),
+            );
 
     row()
         .w_full()
@@ -1365,6 +1392,7 @@ fn entry_row(entry: &voidzip::archive::ArchiveEntry, dark: bool) -> El {
     };
 
     row()
+        .role("listitem")
         .w_full()
         .h(44.0)
         .items_center()
@@ -1447,7 +1475,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
             .min_h(0.0)
             .gap(9.0)
             .scroll(ScrollSpec::default())
-            .scroll_edge_fade(12.0)
+            .scroll_edge_fade(14.0)
             .child(info_line(
                 "文件",
                 summary.file_count.to_string(),
@@ -1506,13 +1534,13 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
 
     col()
         .key("summary-panel")
-        .w(282.0)
+        .w(SIDE_PANEL_WIDTH)
         .h_full()
         .min_h(0.0)
         .padding(18.0)
-        .gap(13.0)
+        .gap(11.0)
         .fill(p.panel)
-        .corners([16.0, 5.0, 16.0, 5.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line)
         .child(
             row()
@@ -1535,6 +1563,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         )
         .child(divider(dark))
         .child(details)
+        .child(divider(dark))
         .child(
             primary_button(
                 "extract-quick",
@@ -1567,11 +1596,13 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
 
     let mut list = col()
         .key("entry-list")
+        .role("list")
+        .label("压缩包条目")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(16.0);
+        .scroll_edge_fade(18.0);
     if summary.entries.is_empty() {
         list = list.child(col().w_full().h(190.0).center().child(small_text(
             "这个压缩包没有条目",
@@ -1642,6 +1673,7 @@ fn input_row(index: usize, path: &Path, dark: bool) -> El {
     let name = display_name(path);
     let kind = if path.is_dir() { "文件夹" } else { "文件" };
     row()
+        .role("listitem")
         .w_full()
         .h(48.0)
         .items_center()
@@ -1679,6 +1711,7 @@ fn input_row(index: usize, path: &Path, dark: bool) -> El {
                 .on_press(move |state: &mut AppState, _tx: &mut Tx| {
                     if index < state.create_inputs.len() {
                         state.create_inputs.remove(index);
+                        state.vz_block_size_note = None;
                     }
                 }),
         )
@@ -1699,6 +1732,8 @@ fn format_selector(state: &AppState, dark: bool) -> El {
         .child(
             row()
                 .key("format-selector")
+                .role("radiogroup")
+                .label("压缩格式")
                 .w_full()
                 .items_center()
                 .gap(6.0)
@@ -1790,6 +1825,10 @@ where
 fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let selected = state.auto_compress;
+    let detail = match state.create_format {
+        ArchiveFormat::SevenZ => "试压 5 种算法；较慢，选择最小结果",
+        _ => "试压 6 种算法；较慢，兼容性可能变化",
+    };
     let switch = if selected {
         row()
             .key("auto-compress-switch")
@@ -1861,15 +1900,7 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
                     .max_lines(1)
                     .elide_middle(),
                 )
-                .child(
-                    small_text(
-                        "逐个试压选最小体积；较慢，ZIP 可能降低兼容性",
-                        9.6,
-                        420.0,
-                        p.text_muted,
-                    )
-                    .max_lines(2),
-                ),
+                .child(small_text(detail, 9.6, 420.0, p.text_muted).max_lines(2)),
         )
         .child(switch.shrink())
         .on_press(|state: &mut AppState, _tx: &mut Tx| {
@@ -1885,11 +1916,13 @@ fn create_view(state: &AppState, dark: bool) -> El {
     let vz_auto_blocks = state.vz_options.block_enabled && state.vz_options.auto_block_codec;
 
     let mut input_list = col()
+        .role("list")
+        .label("待压缩项目")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(14.0);
+        .scroll_edge_fade(16.0);
     if state.create_inputs.is_empty() {
         input_list = input_list.child(
             col()
@@ -1957,6 +1990,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
                         state.busy,
                         |state: &mut AppState, _tx: &mut Tx| {
                             state.create_inputs.clear();
+                            state.vz_block_size_note = None;
                             state.message = Some(Message::info("已清空待压缩项目"));
                         },
                     )
@@ -2003,7 +2037,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .min_h(0.0)
         .gap(9.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0)
+        .scroll_edge_fade(18.0)
         .child(format_selector(state, dark))
         .child(if vz_selected {
             create_vz_controls(state, dark)
@@ -2021,13 +2055,13 @@ fn create_view(state: &AppState, dark: bool) -> El {
 
     let right = col()
         .key("build-settings")
-        .w(286.0)
+        .w(SIDE_PANEL_WIDTH)
         .h_full()
         .min_h(0.0)
         .padding(18.0)
-        .gap(13.0)
+        .gap(11.0)
         .fill(p.panel_alt)
-        .corners([20.0, 7.0, 20.0, 7.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line)
         .child(
             row()
@@ -2048,6 +2082,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
             p.text_soft,
         ))
         .child(settings_scroll)
+        .child(divider(dark))
         .child(
             primary_button(
                 "create-confirm",
@@ -2618,6 +2653,7 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
                 |state: &mut AppState, _tx: &mut Tx| {
                     state.screen = Screen::Settings;
                     state.settings_tab = SettingsTab::Vz;
+                    state.vz_block_size_note = None;
                 },
             )
             .w_full(),
@@ -3035,6 +3071,7 @@ fn apply_vz_settings(state: &mut AppState, _tx: &mut Tx) {
         Ok(()) => {
             state.vz_options = options;
             state.vz_options_saved = options;
+            state.vz_block_size_note = None;
             state.message = Some(Message::success("VZ 格式设置已保存到当前用户配置"));
         }
         Err(error) => {
@@ -3093,11 +3130,12 @@ fn settings_view(state: &AppState, dark: bool) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(13.0)
+        .gap(11.0)
         .child(display_text("设置", 31.0, p.text))
         .child(tabs)
         .child(small_text(subtitle, 10.8, 420.0, p.text_soft).max_lines(2))
         .child(scroll)
+        .child(divider(dark))
         .child(footer);
 
     row()
@@ -3114,6 +3152,8 @@ fn settings_tab_bar(state: &AppState, dark: bool) -> El {
     let is_vz = state.settings_tab == SettingsTab::Vz;
     row()
         .key("settings-tabs")
+        .role("tablist")
+        .label("设置分区")
         .w_full()
         .items_center()
         .gap(8.0)
@@ -3149,7 +3189,7 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
         .min_h(0.0)
         .gap(9.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0)
+        .scroll_edge_fade(18.0)
         .child(setting_row(
             SettingSpec {
                 key: "shell-menu-enabled",
@@ -3245,8 +3285,17 @@ fn shell_settings_footer(state: &AppState, dark: bool) -> El {
             } else {
                 "右键菜单当前处于关闭状态"
             })
-            .font(TextStyle::new(10.4, 480.0))
-            .color(if invalid { p.danger } else { p.text_muted })
+            .font(TextStyle::new(
+                10.4,
+                if invalid || dirty { 560.0 } else { 480.0 },
+            ))
+            .color(if invalid {
+                p.danger
+            } else if dirty {
+                p.accent
+            } else {
+                p.text_muted
+            })
             .grow(1.0)
             .max_lines(1)
             .elide_middle(),
@@ -3293,13 +3342,13 @@ fn shell_settings_panel(state: &AppState, dark: bool) -> El {
 
     col()
         .key("settings-panel")
-        .w(282.0)
+        .w(SIDE_PANEL_WIDTH)
         .h_full()
         .min_h(0.0)
         .padding(18.0)
-        .gap(13.0)
+        .gap(11.0)
         .fill(p.panel_alt)
-        .corners([16.0, 5.0, 16.0, 5.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line)
         .child(
             row()
@@ -3341,7 +3390,7 @@ fn vz_settings_scroll(state: &AppState, dark: bool) -> El {
         .min_h(0.0)
         .gap(9.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0)
+        .scroll_edge_fade(18.0)
         .child(vz_settings_content(state, dark))
 }
 
@@ -3358,8 +3407,8 @@ fn vz_settings_footer(state: &AppState, dark: bool) -> El {
             } else {
                 "VZ 配置会用于新建与“压缩为最小”"
             })
-            .font(TextStyle::new(10.4, 480.0))
-            .color(p.text_muted)
+            .font(TextStyle::new(10.4, if dirty { 560.0 } else { 480.0 }))
+            .color(if dirty { p.accent } else { p.text_muted })
             .grow(1.0)
             .max_lines(1)
             .elide_middle(),
@@ -3421,7 +3470,7 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
         .min_h(0.0)
         .gap(9.0)
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(10.0)
+        .scroll_edge_fade(14.0)
         .child(info_line("容器版本", "VZ v1".into(), dark, false))
         .child(info_line("算法记录", "3 bit / 块".into(), dark, true))
         .child(info_line(
@@ -3496,13 +3545,13 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
         ));
 
     col().key("settings-panel")
-        .w(282.0)
+        .w(SIDE_PANEL_WIDTH)
         .h_full()
         .min_h(0.0)
         .padding(18.0)
-        .gap(13.0)
+        .gap(11.0)
         .fill(p.panel_alt)
-        .corners([16.0, 5.0, 16.0, 5.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line)
         .child(
             row()
@@ -3635,7 +3684,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .padding(18.0)
         .gap(14.0)
         .fill(p.surface)
-        .corners([16.0, 5.0, 16.0, 5.0])
+        .corners(PANEL_CORNERS)
         .border(1.0, p.line)
         .child(top_bar(state, dark));
 
@@ -4132,6 +4181,8 @@ mod tests {
         runtime.frame(1.0 / 60.0);
 
         assert_within(&runtime, "top-bar", "shell");
+        assert_within(&runtime, "open-archive-top", "top-bar");
+        assert!(runtime.find("new-archive-top").is_none());
         assert_within(&runtime, "content-area", "shell");
         assert_within(&runtime, "status-bar", "shell");
         assert_within(&runtime, "build-main", "content-area");
@@ -4160,6 +4211,8 @@ mod tests {
             state.summary = Some(demo_summary());
         });
         runtime.frame(2.0 / 60.0);
+        assert_within(&runtime, "open-archive-top", "top-bar");
+        assert_within(&runtime, "new-archive-top", "top-bar");
         assert_within(&runtime, "archive-main", "content-area");
         assert_within(&runtime, "summary-panel", "content-area");
         assert_within(&runtime, "summary-scroll", "summary-panel");
@@ -4197,6 +4250,8 @@ mod tests {
         runtime.frame(5.0 / 60.0);
         assert_within(&runtime, "empty-hero", "content-area");
         assert_within(&runtime, "drop-zone", "content-area");
+        assert_within(&runtime, "supported-formats-badge", "drop-zone");
+        assert_within(&runtime, "pick-archive-drop", "drop-zone");
 
         runtime.update(|state, _| {
             state.screen = Screen::Settings;
@@ -4207,6 +4262,8 @@ mod tests {
         });
         runtime.frame(6.0 / 60.0);
         assert_within(&runtime, "top-bar", "shell");
+        assert_within(&runtime, "open-archive-top", "top-bar");
+        assert_within(&runtime, "new-archive-top", "top-bar");
         assert_within(&runtime, "settings-main", "content-area");
         assert_within(&runtime, "settings-scroll", "settings-main");
         assert_within(&runtime, "shell-menu-apply", "settings-main");
@@ -4348,6 +4405,14 @@ mod tests {
         });
         runtime.frame(2.0 / 60.0);
         assert!(runtime.find("error-banner").is_some());
+        assert!(runtime.find("dismiss-error").is_some());
+
+        let (x, y) = runtime.find("dismiss-error").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0 / 60.0);
+        assert!(runtime.state.message.is_none());
+        assert!(runtime.find("error-banner").is_none());
     }
 
     #[test]
@@ -4356,6 +4421,56 @@ mod tests {
         assert!(runtime.find("pick-archive-hero").is_some());
         assert!(runtime.find("create-hero").is_some());
         assert!(runtime.find("pick-archive-drop").is_some());
+        assert!(runtime.find("supported-formats-badge").is_some());
+    }
+
+    #[test]
+    fn top_bar_keeps_one_primary_action_and_hides_noop_new_on_create() {
+        let mut runtime = runtime();
+        assert!(runtime.find("new-archive-top").is_some());
+
+        let (x, y) = runtime.find("nav-build").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.screen, Screen::Create);
+        assert!(runtime.find("new-archive-top").is_none());
+        assert!(runtime.find("open-archive-top").is_some());
+
+        let (x, y) = runtime.find("nav-settings").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.screen, Screen::Settings);
+        assert!(runtime.find("new-archive-top").is_some());
+    }
+
+    #[test]
+    fn stale_vz_block_size_note_clears_when_inputs_or_settings_change() {
+        let mut runtime = runtime();
+        runtime.update(|state, _| {
+            state.screen = Screen::Create;
+            state.create_format = ArchiveFormat::Vz;
+            state.create_inputs = vec![PathBuf::from("D:/Projects/voidzip/README.md")];
+            state.vz_block_size_note = Some("已比较 4 个候选".into());
+        });
+        runtime.frame(1.0 / 60.0);
+        let (x, y) = runtime.find("remove-input-0").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert!(runtime.state.create_inputs.is_empty());
+        assert!(runtime.state.vz_block_size_note.is_none());
+
+        runtime.update(|state, _| {
+            state.vz_block_size_note = Some("已比较 4 个候选".into());
+        });
+        let (x, y) = runtime.find("nav-settings").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0 / 60.0);
+        assert_eq!(runtime.state.screen, Screen::Settings);
+        assert!(runtime.state.vz_block_size_note.is_none());
     }
 
     #[test]
