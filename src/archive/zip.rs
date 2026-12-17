@@ -1,7 +1,7 @@
 //! ZIP backend built on the `zip` crate.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use zip::write::SimpleFileOptions;
@@ -9,7 +9,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveSummary, CompressionPolicy, CreateDetails,
-    InputEntry, Result, collect_inputs,
+    InputEntry, Result, collect_inputs, parallel, persist_temp_file,
 };
 
 pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
@@ -109,7 +109,7 @@ pub(super) fn create_archive(
     let entries = collect_inputs(inputs)?;
     match policy {
         CompressionPolicy::Standard => {
-            let entry_count = write_zip_archive(&entries, destination, standard_candidate())?;
+            let entry_count = create_standard_archive(&entries, destination)?;
             Ok(CreateDetails {
                 entry_count,
                 algorithm: "Deflate".into(),
@@ -119,53 +119,77 @@ pub(super) fn create_archive(
     }
 }
 
-fn create_best_archive(entries: &[InputEntry], destination: &Path) -> Result<CreateDetails> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let temp_dir = tempfile::Builder::new()
+fn create_standard_archive(entries: &[InputEntry], destination: &Path) -> Result<usize> {
+    let parent = destination_parent(destination);
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::Builder::new()
         .prefix(".voidzip-zip-")
-        .tempdir_in(parent)?;
-    let mut best: Option<(PathBuf, u64, &'static str)> = None;
-    let mut last_error = None;
+        .tempfile_in(parent)?;
+    let entry_count = write_zip_archive(entries, temporary.as_file_mut(), standard_candidate())?;
+    persist_temp_file(temporary, destination)?;
+    Ok(entry_count)
+}
 
-    for (index, candidate) in auto_candidates().into_iter().enumerate() {
-        let candidate_path = temp_dir.path().join(format!("candidate-{index}.zip"));
-        match write_zip_archive(entries, &candidate_path, candidate) {
-            Ok(_) => {
-                let size = candidate_path.metadata()?.len();
+fn create_best_archive(entries: &[InputEntry], destination: &Path) -> Result<CreateDetails> {
+    let parent = destination_parent(destination);
+    std::fs::create_dir_all(parent)?;
+    let candidates = auto_candidates();
+    let workers = parallel::available_workers(candidates.len()).min(4);
+    let results = parallel::run_parallel_jobs(candidates.len(), workers, |index| {
+        let candidate = candidates[index];
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".voidzip-zip-")
+            .tempfile_in(parent)?;
+        write_zip_archive(entries, temporary.as_file_mut(), candidate)?;
+        let size = temporary.as_file().metadata()?.len();
+        Ok((temporary, size))
+    });
+
+    let mut best: Option<(tempfile::NamedTempFile, u64, &'static str)> = None;
+    let mut last_error = None;
+    for (candidate, result) in candidates.iter().zip(results) {
+        match result {
+            Some(Ok((temporary, size))) => {
                 if best
                     .as_ref()
                     .is_none_or(|(_, best_size, _)| size < *best_size)
                 {
-                    best = Some((candidate_path, size, candidate.label));
+                    best = Some((temporary, size, candidate.label));
                 }
             }
-            Err(error) => last_error = Some(error),
+            Some(Err(error)) => last_error = Some(error),
+            None => {
+                last_error = Some(ArchiveError::Message(format!(
+                    "ZIP 候选算法 {} 未返回结果",
+                    candidate.label
+                )));
+            }
         }
     }
 
-    let (best_path, _, algorithm) = best.ok_or_else(|| {
+    let (temporary, _, algorithm) = best.ok_or_else(|| {
         last_error.unwrap_or_else(|| ArchiveError::Message("没有可用的 ZIP 压缩算法".into()))
     })?;
-    std::fs::copy(best_path, destination)?;
+    persist_temp_file(temporary, destination)?;
     Ok(CreateDetails {
         entry_count: entries.len(),
         algorithm: algorithm.to_owned(),
     })
 }
 
-fn write_zip_archive(
+fn write_zip_archive<W: Write + Seek>(
     entries: &[InputEntry],
-    destination: &Path,
+    output: W,
     candidate: ZipCandidate,
 ) -> Result<usize> {
-    let file = File::create(destination)?;
-    let mut writer = ZipWriter::new(file);
+    let mut writer = ZipWriter::new(output);
     let options = SimpleFileOptions::default()
         .compression_method(candidate.method)
         .compression_level(candidate.level)
         .large_file(true);
     let directory_options =
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut buffer = [0_u8; 64 * 1024];
 
     for entry in entries {
         if entry.is_dir {
@@ -178,12 +202,19 @@ fn write_zip_archive(
         } else {
             writer.start_file(entry.name.clone(), options)?;
             let mut source = File::open(&entry.source)?;
-            io::copy(&mut source, &mut writer)?;
+            loop {
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                writer.write_all(&buffer[..read])?;
+            }
         }
     }
     writer.finish()?;
     Ok(entries.len())
 }
+
 pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -215,6 +246,31 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub(super) fn verify_archive(path: &Path) -> Result<()> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let relative = entry.enclosed_name().ok_or_else(|| {
+            ArchiveError::UnsafePath(entry.name().unwrap_or_default().into_owned())
+        })?;
+        if entry.is_symlink() {
+            return Err(ArchiveError::SymlinkUnsupported(relative));
+        }
+        if !entry.is_dir() {
+            io::copy(&mut entry, &mut io::sink())?;
+        }
+    }
+    Ok(())
+}
+
+fn destination_parent(destination: &Path) -> &Path {
+    destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn display_file_name(path: &Path) -> String {

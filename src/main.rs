@@ -18,9 +18,10 @@ use voidzip::archive::{
     ArchiveFormat, ArchiveSummary, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, CompressionPolicy,
     DELTA_DISTANCE_PRESETS, DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS,
     SUPPORTED_OPEN_EXTENSIONS, THREAD_PRESETS, VzBlockSizeRecommendation, VzOptions,
-    ZSTD_WINDOW_LOG_PRESETS, create_archive_with_policy, create_vz_archive, extract_archive,
-    is_supported_archive, open_archive, recommend_vz_block_size,
+    ZSTD_WINDOW_LOG_PRESETS, copy_file_atomically, create_archive_with_policy, create_vz_archive,
+    extract_archive, is_supported_archive, open_archive, recommend_vz_block_size,
 };
+use voidzip::cli;
 
 const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
 
@@ -427,19 +428,38 @@ fn create_minimum_archive(
     let zip_path = temp_dir.path().join("candidate.zip");
     let sevenz_path = temp_dir.path().join("candidate.7z");
     let vz_path = temp_dir.path().join("candidate.vz");
-    let zip_result = create_archive_with_policy(
-        ArchiveFormat::Zip,
-        inputs,
-        &zip_path,
-        CompressionPolicy::AutoBest,
-    );
-    let sevenz_result = create_archive_with_policy(
-        ArchiveFormat::SevenZ,
-        inputs,
-        &sevenz_path,
-        CompressionPolicy::AutoBest,
-    );
-    let vz_result = create_vz_archive(inputs, &vz_path, vz_options);
+    let (zip_result, sevenz_result, vz_result) = std::thread::scope(|scope| {
+        let zip = scope.spawn(|| {
+            create_archive_with_policy(
+                ArchiveFormat::Zip,
+                inputs,
+                &zip_path,
+                CompressionPolicy::AutoBest,
+            )
+            .map_err(|error| error.to_string())
+        });
+        let sevenz = scope.spawn(|| {
+            create_archive_with_policy(
+                ArchiveFormat::SevenZ,
+                inputs,
+                &sevenz_path,
+                CompressionPolicy::AutoBest,
+            )
+            .map_err(|error| error.to_string())
+        });
+        let vz = scope.spawn(|| {
+            create_vz_archive(inputs, &vz_path, vz_options).map_err(|error| error.to_string())
+        });
+        (
+            zip.join()
+                .unwrap_or_else(|_| Err("ZIP 压缩线程异常终止".into())),
+            sevenz
+                .join()
+                .unwrap_or_else(|_| Err("7Z 压缩线程异常终止".into())),
+            vz.join()
+                .unwrap_or_else(|_| Err("VZ 压缩线程异常终止".into())),
+        )
+    });
 
     let mut candidates: Vec<(ArchiveFormat, &Path, String, u64)> = Vec::new();
     if let Ok(report) = zip_result
@@ -478,7 +498,7 @@ fn create_minimum_archive(
         .min_by_key(|(_, _, _, size)| *size)
         .ok_or_else(|| "ZIP、7Z 与 VZ 均无法完成压缩".to_owned())?;
     let destination = unique_archive_path(parent, base_name, format);
-    std::fs::copy(source, &destination).map_err(|error| error.to_string())?;
+    copy_file_atomically(source, &destination).map_err(|error| error.to_string())?;
     let summary = open_archive(&destination).map_err(|error| error.to_string())?;
     Ok(TaskOutcome::Created {
         path: destination,
@@ -3929,8 +3949,13 @@ fn run_app(initial_state: Option<AppState>) {
 }
 
 fn main() {
-    rune::set_app_id("dev.voidzip.app");
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    if let Some(exit_code) = cli::try_run(&args) {
+        std::process::exit(exit_code);
+    }
+
+    rune::set_app_id("dev.voidzip.app");
 
     #[cfg(windows)]
     {

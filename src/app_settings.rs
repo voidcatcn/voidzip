@@ -57,6 +57,10 @@ fn save_to_path(path: &Path, options: &VzOptions) -> Result<(), String> {
         .flush()
         .map_err(|error| format!("无法保存 VZ 配置：{error}"))?;
     temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("无法同步 VZ 配置：{error}"))?;
+    temporary
         .persist(path)
         .map_err(|error| format!("无法保存 VZ 配置：{}", error.error))?;
     Ok(())

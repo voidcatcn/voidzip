@@ -4,6 +4,7 @@
 //! backend dispatch here makes tests independent of Rune and keeps each format
 //! implementation isolated from window code.
 
+mod parallel;
 mod rar;
 mod sevenz;
 mod vz;
@@ -16,7 +17,7 @@ pub use vz::{
 };
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -259,6 +260,39 @@ pub fn recommend_vz_block_size(
     vz::recommend_block_size(inputs, options)
 }
 
+/// Copy a completed file over `destination` using a same-directory temporary
+/// file and atomic replace, so failed writes never destroy an existing archive.
+pub fn copy_file_atomically(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+    let source = source.as_ref();
+    let destination = destination.as_ref();
+    let mut input = File::open(source)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".voidzip-output-")
+        .tempfile_in(parent)?;
+    std::io::copy(&mut input, temporary.as_file_mut())?;
+    persist_temp_file(temporary, destination)
+}
+
+/// Flush, sync and atomically replace `destination` with a completed temporary
+/// archive. The temporary file lives in the destination directory so the
+/// final replace stays on the same filesystem.
+pub(super) fn persist_temp_file(
+    mut temporary: tempfile::NamedTempFile,
+    destination: &Path,
+) -> Result<()> {
+    temporary.as_file_mut().flush()?;
+    temporary.as_file_mut().sync_all()?;
+    temporary
+        .persist(destination)
+        .map_err(|error| ArchiveError::Io(error.error))?;
+    Ok(())
+}
+
 pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let destination = destination.as_ref();
@@ -268,6 +302,18 @@ pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) ->
         ArchiveFormat::SevenZ => sevenz::extract_archive(path, destination),
         ArchiveFormat::Rar => rar::extract_archive(path, destination),
         ArchiveFormat::Vz => vz::extract_archive(path, destination),
+    }
+}
+
+/// Verify every compressed stream and checksum without writing extracted
+/// files to disk. This is the engine behind the CLI `test` command.
+pub fn test_archive(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match detect_format(path)? {
+        ArchiveFormat::Zip => zip::verify_archive(path),
+        ArchiveFormat::SevenZ => sevenz::verify_archive(path),
+        ArchiveFormat::Rar => rar::verify_archive(path),
+        ArchiveFormat::Vz => vz::verify_archive(path),
     }
 }
 
@@ -396,6 +442,7 @@ mod tests {
 
         let archive = temp.path().join("result.zip");
         create_archive(ArchiveFormat::Zip, std::slice::from_ref(&source), &archive).unwrap();
+        test_archive(&archive).unwrap();
         let summary = open_archive(&archive).unwrap();
         assert_eq!(summary.format, ArchiveFormat::Zip);
         assert!(
@@ -433,6 +480,7 @@ mod tests {
             &archive,
         )
         .unwrap();
+        test_archive(&archive).unwrap();
         let summary = open_archive(&archive).unwrap();
         assert_eq!(summary.format, ArchiveFormat::SevenZ);
         assert!(
@@ -493,6 +541,8 @@ mod tests {
         let output = temp.path().join("output");
         let error = extract_archive(&archive_path, &output).unwrap_err();
         assert!(matches!(error, ArchiveError::UnsafePath(_)));
+        let test_error = test_archive(&archive_path).unwrap_err();
+        assert!(matches!(test_error, ArchiveError::UnsafePath(_)));
         assert!(!temp.path().join("escaped.txt").exists());
     }
 
@@ -570,6 +620,7 @@ mod tests {
             ..VzOptions::default()
         };
         let report = create_vz_archive(std::slice::from_ref(&source), &archive, &options).unwrap();
+        test_archive(&archive).unwrap();
         assert!(report.algorithm.contains("VZ"));
         assert_eq!(detect_format(&archive).unwrap(), ArchiveFormat::Vz);
 
@@ -596,6 +647,7 @@ mod tests {
     #[test]
     fn rar_fixture_lists_and_extracts() {
         let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/version.rar");
+        test_archive(&archive).unwrap();
         let summary = open_archive(&archive).unwrap();
         assert_eq!(summary.format, ArchiveFormat::Rar);
         assert_eq!(summary.file_count, 1);
@@ -607,6 +659,71 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(output.join("VERSION")).unwrap(),
             "unrar-0.4.0"
+        );
+    }
+
+    #[test]
+    fn failed_creation_preserves_the_existing_archive_and_avoids_side_effects() {
+        let temp = tempdir().unwrap();
+        let missing = temp.path().join("missing.txt");
+        let existing = temp.path().join("existing.zip");
+        std::fs::write(&existing, b"previous archive bytes").unwrap();
+
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            assert!(create_archive(format, std::slice::from_ref(&missing), &existing).is_err());
+            assert_eq!(std::fs::read(&existing).unwrap(), b"previous archive bytes");
+        }
+        assert!(
+            create_vz_archive(
+                std::slice::from_ref(&missing),
+                &existing,
+                &VzOptions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"previous archive bytes");
+
+        let nested = temp.path().join("new/nested/output.zip");
+        assert!(create_archive(ArchiveFormat::Zip, &[missing], &nested).is_err());
+        assert!(!nested.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn archive_creation_atomically_replaces_existing_targets() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("payload.txt");
+        std::fs::write(&source, b"atomic replacement payload".repeat(128)).unwrap();
+        let archive = temp.path().join("replacement.zip");
+        std::fs::write(&archive, b"stale bytes").unwrap();
+
+        create_archive(ArchiveFormat::Zip, &[source], &archive).unwrap();
+        assert!(open_archive(&archive).is_ok());
+        assert!(
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(".voidzip-"))
+        );
+    }
+
+    #[test]
+    fn atomic_copy_replaces_destination_and_cleans_its_temporary_file() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source.bin");
+        let destination = temp.path().join("destination.bin");
+        std::fs::write(&source, b"new bytes").unwrap();
+        std::fs::write(&destination, b"old bytes").unwrap();
+
+        copy_file_atomically(&source, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
+        assert!(
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".voidzip-output-"))
         );
     }
 

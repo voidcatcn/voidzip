@@ -53,6 +53,15 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn verify_archive(path: &Path) -> Result<()> {
+    let archive = Archive::new(path).as_first_part().open_for_processing()?;
+    let mut cursor = archive.read_header()?;
+    while let Some(entry) = cursor {
+        cursor = entry.test()?.read_header()?;
+    }
+    Ok(())
+}
+
 fn display_file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())

@@ -46,11 +46,13 @@ VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](
 ## 通用能力
 
 - 原生文件选择器：打开 ZIP / 7Z / RAR / VZ，选择文件或文件夹创建归档。
-- ZIP/7Z 可选自动择优：实际试压候选算法并选择最小归档；默认使用兼容的 DEFLATE / LZMA2，自动模式更慢，ZIP 极端算法可能降低第三方兼容性。
+- ZIP/7Z 可选自动择优：在线程上限内并行试压候选算法并选择最小归档，7Z 候选还会共享当前最优体积上限并在超额时提前中止；默认使用兼容的 DEFLATE / LZMA2，自动模式更慢，ZIP 极端算法可能降低第三方兼容性。
 - 拖放：单个受支持归档会直接打开；其他文件或文件夹会进入新建压缩包流程。
 - 后台压缩、解压与 VZ 自动块大小计算：界面保持可交互，完成后通过通道唤醒 Rune 状态循环。
 - 归档条目浏览：路径、原始大小、压缩大小、压缩率、加密状态；VZ 显示原生容器标记。
 - 安全解压：ZIP 使用封闭路径校验，7Z 使用后端安全路径拼接，RAR 使用后端的基目录解压接口，VZ 使用自研路径与 CRC 校验。
+- 原子落盘：ZIP、7Z、VZ 创建均写入目标目录内的临时文件，`flush` + `sync_all` 后再原子替换；失败不会截断或破坏已有目标。
+- 无落盘完整性校验：`voidzip test` 直接解码并校验压缩流/CRC，不生成临时解压目录。
 - 解压目录自动避让：默认生成 `<归档名>`，已存在时生成 `<归档名> (2)`，不会静默覆盖已有目录。
 - 重名顶层项目自动去重：例如 `same.txt` 与 `same (2).txt`。
 - 中文界面、冷灰与琥珀视觉系统、顶部工作台导航、归档检查器、无头场景和基础可访问性语义。
@@ -67,6 +69,32 @@ Release 构建：
 ```powershell
 cargo build --release
 ```
+
+## 命令行（CLI）
+
+`voidzip.exe` 同时提供无界面 CLI，与桌面应用共用同一套归档引擎、VZ 自动选块和并行压缩实现。
+
+```powershell
+# 创建 ZIP / 7Z / VZ（输出格式默认由扩展名推断）
+voidzip create -o backup.zip photos/
+voidzip create -o backup.7z --auto-best photos/
+voidzip create -o backup.vz --vz-preset top4 --auto-block-size photos/
+
+# 指定格式但省略 -o 时，自动在输入旁生成不重名的目标文件
+voidzip create --format vz --auto-block-size photos/
+
+# 机器可读 JSON、列目录、解压与无落盘完整性校验
+voidzip create -o backup.vz --json photos/
+voidzip list backup.vz --json
+voidzip extract backup.vz -o restore/
+voidzip test backup.vz
+voidzip --help
+voidzip create --help
+```
+
+- 退出码：`0` 成功，`1` 运行/归档错误，`2` 参数用法错误；管道提前关闭 (`BrokenPipe`) 视为正常结束。
+- VZ 参数：`--vz-preset top2|top4|full`、`--block-size <MiB>`、`--auto-block-size`、`--no-blocks`、`--solid-size`、`--dictionary`、`--level`、`--threads`、`--memory`、`--archive-codec`、`--no-filters`、`--no-extension-sort`、`--no-bt4`。
+- ZIP/7Z 自动择优最多分别使用 4 / 2 个受 CPU 并行度约束的候选 worker；7Z 限制并发并在共享最优体积上限内提前中止超额候选，以控制 LZMA2/PPMd 内存峰值。桌面“压缩为最小”会并行生成 ZIP、7Z、VZ 候选，最后原子复制最小结果。
 
 ### Windows 右键菜单
 
@@ -117,7 +145,8 @@ cargo test --bin voidzip minimum_window_and_large_text_have_no_fixed_element_ove
 - VZ 统一 API 创建/列目录/解压往返、8 种算法逐一往返、BCJ2/Delta/组合过滤往返、3-bit 算法表跨字节与填充位校验、固实分组与扩展名排序、块禁用时自定义 LZMA2、自动块大小结果、路径穿越与损坏拒绝。
 - VZ 自动选码：TOP2/TOP4/全量预设往返与文件头记录、所有编码器在共享上限下的取消路径、16 KiB 检查点与提前终止、不可压缩数据回退 Stored。
 - RAR 实际测试归档的列目录和解压。
-- ZIP 路径穿越拦截。
+- 所有格式的无落盘完整性校验、ZIP 路径穿越拦截、失败创建保留旧目标、原子替换与临时文件清理。
+- CLI 参数解析、帮助/版本、JSON 输出、ZIP/7Z/VZ 往返、自动选块与 0/1/2 退出码。
 - 同名顶层项目去重、解压目录避让和扩展名规范化。
 - 右键菜单任务构造、设置页交互保存与 VZ 配置 JSON 往返。
 
@@ -142,10 +171,11 @@ cargo run --release --example vz_bench -- <input> <output.vz> [threads] [top2|to
 
 ```text
 src/
-  archive.rs             # 格式识别、统一归档 API、输入遍历与回归测试
-  archive/zip.rs         # ZIP 后端
-  archive/sevenz.rs      # 7Z 后端
-  archive/rar.rs         # RAR 只读后端
+  archive.rs             # 格式识别、统一 API、原子持久化、完整性校验与测试
+  archive/parallel.rs    # ZIP/7Z 自动择优共享的有界并行 worker 池
+  archive/zip.rs         # ZIP 后端（原子创建、并行择优、无落盘校验）
+  archive/sevenz.rs      # 7Z 后端（原子创建、并行择优、无落盘校验）
+  archive/rar.rs         # RAR 只读后端（列目录、解压、校验）
   archive/vz/
     mod.rs               # VZ 创建/读取/解压、并行压缩与自动块大小
     options.rs           # 公开 VZ 配置、算法枚举与预设
@@ -153,10 +183,11 @@ src/
     codec.rs             # 8 种块算法、受限 writer 与提前取消
     filter.rs            # BCJ2、Delta 与文件类型检测
     planner.rs           # 扩展名排序、固实分组与块规划
+  cli.rs                 # 手写参数解析、JSON 输出、CLI 子命令与测试
   app_settings.rs        # 当前用户 VZ 配置加载与原子保存
   shell_menu.rs          # Windows HKCU 右键菜单注册/移除
-  main.rs                # Rune 应用、文件对话框、后台任务和界面
-  lib.rs                 # 可测试归档库入口
+  main.rs                # CLI 入口、Rune 应用、文件对话框、后台任务和界面
+  lib.rs                 # 可测试归档库与 CLI 入口
 docs/VZ_FORMAT.md        # VZ v1 二进制格式规范
 windows/shell/           # 独立 Rust IExplorerCommand Shell 扩展
 scripts/                 # 右键菜单启用/移除脚本

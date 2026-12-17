@@ -23,7 +23,7 @@ use planner::{BlockSpec, VzPlan};
 
 use crate::archive::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveSummary, CreateDetails, InputEntry, Result,
-    collect_inputs,
+    collect_inputs, persist_temp_file,
 };
 
 pub use options::{
@@ -158,11 +158,8 @@ fn create_entry_archive(
         let header = build_archive_header(&options, data_length, index_offset, &index_bytes)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
-        file.flush()?;
     }
-    temporary
-        .persist(destination)
-        .map_err(|error| ArchiveError::Io(error.error))?;
+    persist_temp_file(temporary, destination)?;
 
     Ok(CreatedVz {
         details: CreateDetails {
@@ -530,7 +527,7 @@ pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
         .iter()
         .filter(|entry| !entry.is_dir)
         .map(|entry| entry.size)
-        .sum();
+        .fold(0_u64, u64::saturating_add);
     Ok(ArchiveSummary {
         format: ArchiveFormat::Vz,
         file_name: display_file_name(path),
@@ -541,6 +538,18 @@ pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
         compressed_size: Some(header.data_length),
         entries,
     })
+}
+
+pub(super) fn verify_archive(path: &Path) -> Result<()> {
+    let mut archive = File::open(path)?;
+    let file_len = archive.metadata()?.len();
+    let header = read_header(&mut archive, file_len)?;
+    let index = read_index(&mut archive, &header, file_len)?;
+    validate_platform_path_collisions(&index.entries)?;
+    for block in &index.blocks {
+        let _ = decode_block(&mut archive, block, &index.options)?;
+    }
+    Ok(())
 }
 
 pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
@@ -563,10 +572,14 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
             File::create(&output)?;
             restore_modified_time(&output, entry.modified_unix_secs);
         } else {
+            let end = entry
+                .data_offset
+                .checked_add(entry.size)
+                .ok_or_else(|| ArchiveError::Vz("VZ 条目数据范围溢出".into()))?;
             file_ranges.push(FileRange {
                 entry_index,
                 start: entry.data_offset,
-                end: entry.data_offset + entry.size,
+                end,
             });
         }
     }
