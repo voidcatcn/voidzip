@@ -1,5 +1,7 @@
 # VoidZip
 
+简体中文 | [English](docs/README.en.md) | [हिन्दी](docs/README.hi.md) | [Español](docs/README.es.md) | [العربية](docs/README.ar.md) | [Français](docs/README.fr.md) | [বাংলা](docs/README.bn.md) | [Português (Brasil)](docs/README.pt-BR.md) | [Русский](docs/README.ru.md) | [اردو](docs/README.ur.md)
+
 VoidZip 是一个使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建的原生压缩软件。界面、归档引擎与后台任务均在本机运行，不上传文件。
 
 ## 当前能力
@@ -27,7 +29,7 @@ VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](
 - **算法专属参数**：LZMA/LZMA2 提供 `lc`/`lp`/`pb` 与 BT4/HC4 匹配器（Binary Tree 4-byte 默认开启）；Zstd 窗口对数、Brotli 窗口对数与 PPMd 阶数可调；DEFLATE 使用压缩等级，LZ4/Snappy 使用内置高速策略。
 - **高级过滤器**：x86 同时尝试合并 BCJ2 与四路分流 BCJ2（MAIN/CALL/JUMP/RC 分别压缩）；v2 合并路径记录 `filtered_size`，v1 合并载荷在有界上限内恢复；ARM、ARM64、ARM Thumb、PowerPC、SPARC、IA-64、RISC-V 按 ELF/PE/Mach-O 架构选择对应 BCJ；音视频自动尝试 Delta。组合顺序固定为 Delta → BCJ/BCJ2，逆变换反向；只有实际存储更小时才采用。
 - **规划优化**：按扩展名排序后，若块大小小于固实组上限且固实组确实需要分块，会在累计达到块大小 1/8 的扩展名边界优先封块，减少可执行文件、文本与媒体混入同一块；能放进单块的固实组保持单块。
-- **设置持久化**：设置页包含“右键菜单”与“VZ 格式”两个分区。VZ 配置保存为当前用户 JSON（Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`），并用于新建 VZ 与右键“压缩为最小”。
+- **设置持久化**：设置页包含“通用”“右键菜单”与“VZ 格式”三个分区。VZ 配置保存为当前用户 JSON（Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`），语言配置保存为 `language.json`，并用于新建 VZ、界面显示与右键“压缩为最小”。
 - **安全读取**：校验文件头/索引/载荷 CRC 与每块存储和原始 CRC32；严格检查偏移、大小、3-bit 表长度、保留位、路径穿越、重复路径与平台大小写冲突；输出长度必须与声明一致。
 
 ### 压缩库选择
@@ -57,8 +59,16 @@ VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](
 - 无落盘完整性校验：`voidzip test` 直接解码并校验压缩流/CRC，不生成临时解压目录。
 - 解压目录自动避让：默认生成 `<归档名>`，已存在时生成 `<归档名> (2)`，不会静默覆盖已有目录。
 - 重名顶层项目自动去重：例如 `same.txt` 与 `same (2).txt`。
-- 中文界面、冷灰与琥珀视觉系统、顶部工作台导航、归档检查器、无头场景和基础可访问性语义。
+- 10 种语言界面（简体中文、English、हिन्दी、Español、العربية、Français、বাংলা、Português (Brasil)、Русский、اردو），含阿拉伯语/乌尔都语 RTL 镜像布局；冷灰与琥珀视觉系统、顶部工作台导航、归档检查器、无头场景和基础可访问性语义。
 - 快捷键：`Ctrl/⌘ + O` 打开归档，`Ctrl/⌘ + N` 进入新建页。
+
+## 国际化（i18n）
+
+- 界面、状态消息、设置页和文件对话框标题均从本地语言包读取；支持上表 10 种语言，可在 **设置 → 通用** 即时切换并自动保存到当前用户 `language.json`。
+- 阿拉伯语与乌尔都语启用 RTL 布局镜像；技术名称（ZIP、7Z、VZ、LZMA2、BCJ2 等）保持标准写法。
+- 翻译源文案位于 `locales/*.json`，源码通过 `src/i18n.rs` 的类型化语言枚举、占位符校验与英语/中文回退加载；不使用在线翻译服务。
+- 可用环境变量 `VOIDZIP_LANG=zh-CN|en|hi|es|ar|fr|bn|pt-BR|ru|ur` 覆盖初始界面语言，便于自动化与截图验证。
+- README 提供 10 种语言版本，语言切换入口位于文档顶部。
 
 ## 运行
 
@@ -137,9 +147,10 @@ Rune 固定在提交 `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`，并通过根 `
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test --bin voidzip minimum_window_and_large_text_have_no_fixed_element_overflow
+cargo test --bin voidzip all_languages_render_without_fixed_overflow_at_minimum_window
 ```
 
-每次修改界面后必须运行最小窗口 + 125% 文本溢出门禁；该测试覆盖空态、归档、打包、ZIP 自动模式、VZ 打包、加载、错误、右键设置与 VZ 设置页。另外已使用 Rune 无头渲染检查 `1180×780` 与 `960×640 + 125%` 的 `create-vz`、`settings-vz` 截图。
+每次修改界面后必须运行最小窗口 + 125% 文本溢出门禁；测试覆盖空态、归档、打包、ZIP 自动模式、VZ 打包、加载、错误、右键设置、语言设置页，并逐一用 10 种语言检查固定尺寸元素不溢出。另外已使用 Rune 无头渲染检查 `1180×780` 与 `960×640 + 125%` 的 `create-vz`、`settings-vz` 截图。
 
 测试覆盖：
 
@@ -161,7 +172,7 @@ cargo run -- --snap artifacts/create-vz.png --scene create-vz
 cargo run -- --snap artifacts/settings-vz.png --scene settings-vz
 ```
 
-可用场景：`empty`、`archive`、`create`、`create-auto`、`create-vz`、`create-long`、`settings`、`settings-off`、`settings-vz`、`busy`、`loading`、`error`。
+可用场景：`empty`、`archive`、`create`、`create-auto`、`create-vz`、`create-long`、`settings`、`settings-general`、`settings-off`、`settings-vz`、`busy`、`loading`、`error`。
 
 VZ 基准示例会先执行自动选块大小，再按选中的块大小创建并校验归档：
 
@@ -186,11 +197,14 @@ src/
     filter.rs            # BCJ2、Delta 与文件类型检测
     planner.rs           # 扩展名排序、固实分组与块规划
   cli.rs                 # 手写参数解析、JSON 输出、CLI 子命令与测试
-  app_settings.rs        # 当前用户 VZ 配置加载与原子保存
+  app_settings.rs        # 当前用户 VZ 与语言配置加载/原子保存
+  i18n.rs                # 10 语言枚举、嵌入式目录、占位符格式化与 RTL 元数据
   shell_menu.rs          # Windows HKCU 右键菜单注册/移除
   main.rs                # CLI 入口、Rune 应用、文件对话框、后台任务和界面
   lib.rs                 # 可测试归档库与 CLI 入口
 docs/VZ_FORMAT.md        # VZ v2 二进制格式规范（兼容读取 v1）
+locales/                 # 9 份人工撰写译文目录（简体中文为源文案）
+docs/README.*.md         # 另外 9 种语言的 README 译文
 windows/shell/           # 独立 Rust IExplorerCommand Shell 扩展
 scripts/                 # 右键菜单启用/移除脚本
 ```
@@ -204,4 +218,4 @@ scripts/                 # 右键菜单启用/移除脚本
 - 暂未实现归档内编辑、单条选择解压和精确进度百分比。
 - 符号链接在创建与解压时会被明确拒绝，避免路径逃逸。
 - 解压在 Windows/macOS 会额外拒绝仅大小写不同的路径条目，避免覆盖。
-- Rune 预发布文本栈会对中日韩文本输出 ICU 分词模型告警；字形和布局正常，属于上游日志问题。
+- Rune 预发布文本栈会对中日韩文本输出 ICU 分词模型告警；字形、RTL 与 10 语言最小窗口布局均已验证正常，该日志属于上游问题。

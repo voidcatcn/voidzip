@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use rune::tok;
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec,
-    TextStyle, Tx, Waker, col, el, icon, oklch, oklcha, row, text,
+    App, AppSpec, Color, Cursor, Cx, Direction, El, FileDialogOptions, Icon, Key, KeyEvent,
+    ScrollSpec, TextStyle, Tx, Waker, col, el, icon, oklch, oklcha, row, text,
 };
 use voidzip::archive::{
     ArchiveFormat, ArchiveSummary, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, CompressionPolicy,
@@ -22,6 +22,8 @@ use voidzip::archive::{
     extract_archive, is_supported_archive, open_archive, recommend_vz_block_size,
 };
 use voidzip::cli;
+use voidzip::i18n::{self, Language};
+use voidzip::{tr, trf};
 
 const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
 const SIDE_PANEL_WIDTH: f32 = 286.0;
@@ -53,11 +55,14 @@ static ALERT_ICON: Icon = Icon {
 };
 
 #[cfg(target_os = "windows")]
-const SANS_FAMILIES: &str = "Bahnschrift, Microsoft YaHei UI, Segoe UI";
+const SANS_FAMILIES: &str =
+    "Bahnschrift, Segoe UI, Microsoft YaHei UI, Nirmala UI, Noto Sans Arabic";
 #[cfg(target_os = "macos")]
-const SANS_FAMILIES: &str = "SF Pro Text, PingFang SC";
+const SANS_FAMILIES: &str =
+    "SF Pro Text, PingFang SC, Geeza Pro, Kohinoor Bangla, Devanagari Sangam MN";
 #[cfg(all(unix, not(target_os = "macos")))]
-const SANS_FAMILIES: &str = "Noto Sans, Noto Sans CJK SC";
+const SANS_FAMILIES: &str =
+    "Noto Sans, Noto Sans CJK SC, Noto Sans Arabic, Noto Sans Bengali, Noto Sans Devanagari";
 
 #[cfg(target_os = "windows")]
 const MONO_FAMILIES: &str = "Cascadia Mono, Consolas";
@@ -75,6 +80,7 @@ enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
+    General,
     ShellMenu,
     Vz,
 }
@@ -125,6 +131,7 @@ struct AppState {
     vz_options: VzOptions,
     vz_options_saved: VzOptions,
     vz_block_size_note: Option<String>,
+    language: Language,
     settings_tab: SettingsTab,
     shell_menu_config: shell_menu::ShellMenuConfig,
     shell_menu_saved: shell_menu::ShellMenuConfig,
@@ -145,6 +152,8 @@ impl AppState {
         let (events_tx, events_rx) = mpsc::channel();
         let shell_menu_config = shell_menu::load_current_user();
         let vz_options = app_settings::load_vz_options();
+        let language = app_settings::load_language();
+        i18n::set_active(language);
         Self {
             screen: Screen::Browse,
             archive_path: None,
@@ -155,6 +164,7 @@ impl AppState {
             vz_options,
             vz_options_saved: vz_options,
             vz_block_size_note: None,
+            language,
             settings_tab: SettingsTab::ShellMenu,
             shell_menu_config,
             shell_menu_saved: shell_menu_config,
@@ -171,12 +181,29 @@ impl AppState {
         }
     }
 
+    fn set_language(&mut self, language: Language) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        i18n::set_active(language);
+        self.message = Some(match app_settings::save_language(language) {
+            Ok(()) => Message::success(i18n::t(language, "界面语言已更新并保存")),
+            Err(error) => Message::error(i18n::format(
+                language,
+                "语言已切换，但保存失败：{error}",
+                &[("error", error)],
+            )),
+        });
+    }
+
     fn start_task(&mut self, task: Task) {
         if self.busy {
             return;
         }
+        let language = self.language;
         self.busy = true;
-        self.task_label = Some(task.label().to_owned());
+        self.task_label = Some(task.label(language).to_owned());
         self.spinner_step = 0;
         self.message = None;
         self.last_output = None;
@@ -184,8 +211,11 @@ impl AppState {
         let sender = self.events_tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(task)))
-                .unwrap_or_else(|_| Err("后台任务异常终止，请重试".into()));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(task, language)))
+                    .unwrap_or_else(|_| {
+                        Err(i18n::t(language, "后台任务异常终止，请重试").to_owned())
+                    });
             let _ = sender.send(TaskEvent { result });
             if let Some(waker) = waker {
                 waker();
@@ -208,7 +238,11 @@ impl AppState {
         if added > 0 {
             self.screen = Screen::Create;
             self.vz_block_size_note = None;
-            self.message = Some(Message::info(format!("已添加 {added} 个项目")));
+            self.message = Some(Message::info(i18n::format(
+                self.language,
+                "已添加 {count} 个项目",
+                &[("count", added.to_string())],
+            )));
         }
     }
 
@@ -230,7 +264,7 @@ impl AppState {
                 self.summary = Some(summary);
                 self.screen = Screen::Browse;
                 self.last_output = None;
-                self.message = Some(Message::success("压缩包已载入"));
+                self.message = Some(Message::success(i18n::t(self.language, "压缩包已载入")));
             }
             Ok(TaskOutcome::Created {
                 path,
@@ -240,32 +274,45 @@ impl AppState {
                 self.archive_path = Some(path.clone());
                 self.summary = Some(summary);
                 self.screen = Screen::Browse;
-                self.message = Some(Message::success(format!(
-                    "已用 {} 创建：{}",
-                    algorithm,
-                    display_name(&path)
+                self.message = Some(Message::success(i18n::format(
+                    self.language,
+                    "已用 {algorithm} 创建：{name}",
+                    &[("algorithm", algorithm), ("name", display_name(&path))],
                 )));
                 self.last_output = Some(path);
             }
             Ok(TaskOutcome::Extracted { path }) => {
-                self.message = Some(Message::success(format!("已解压到 {}", path.display())));
+                self.message = Some(Message::success(i18n::format(
+                    self.language,
+                    "已解压到 {path}",
+                    &[("path", path.display().to_string())],
+                )));
                 self.last_output = Some(path);
             }
             Ok(TaskOutcome::VzBlockSizeRecommended { recommendation }) => {
                 self.vz_options.block_enabled = true;
                 self.vz_options.block_size_mib = recommendation.block_size_mib;
-                self.vz_block_size_note = Some(format!(
-                    "并行筛选 {} 个候选 · {} 块 · 3-bit 算法表 {} B",
-                    recommendation.compared_candidates,
-                    recommendation.block_count,
-                    recommendation.codec_table_bytes,
+                self.vz_block_size_note = Some(i18n::format(
+                    self.language,
+                    "并行筛选 {candidates} 个候选 · {blocks} 块 · 3-bit 算法表 {table_bytes} B",
+                    &[
+                        ("candidates", recommendation.compared_candidates.to_string()),
+                        ("blocks", recommendation.block_count.to_string()),
+                        ("table_bytes", recommendation.codec_table_bytes.to_string()),
+                    ],
                 ));
-                self.message = Some(Message::success(format!(
-                    "自动块大小：{} MiB（筛选 {} 个候选，代理体积 {}，算法表 {} B）",
-                    recommendation.block_size_mib,
-                    recommendation.compared_candidates,
-                    format_bytes(recommendation.screened_archive_size),
-                    recommendation.codec_table_bytes,
+                self.message = Some(Message::success(i18n::format(
+                    self.language,
+                    "自动块大小：{size} MiB（筛选 {candidates} 个候选，代理体积 {archive_size}，算法表 {table_bytes} B）",
+                    &[
+                        ("size", recommendation.block_size_mib.to_string()),
+                        ("candidates", recommendation.compared_candidates.to_string()),
+                        (
+                            "archive_size",
+                            format_bytes(recommendation.screened_archive_size),
+                        ),
+                        ("table_bytes", recommendation.codec_table_bytes.to_string()),
+                    ],
                 )));
             }
             Err(error) => {
@@ -276,7 +323,7 @@ impl AppState {
 
     fn extract_to(&mut self, parent: PathBuf) {
         let Some(archive) = self.archive_path.clone() else {
-            self.message = Some(Message::error("请先打开一个压缩包"));
+            self.message = Some(Message::error(i18n::t(self.language, "请先打开一个压缩包")));
             return;
         };
         let destination = unique_extraction_dir(&parent, &archive);
@@ -288,7 +335,7 @@ impl AppState {
 
     fn extract_beside_archive(&mut self) {
         let Some(archive) = self.archive_path.clone() else {
-            self.message = Some(Message::error("请先打开一个压缩包"));
+            self.message = Some(Message::error(i18n::t(self.language, "请先打开一个压缩包")));
             return;
         };
         let parent = archive
@@ -351,19 +398,19 @@ enum Task {
 }
 
 impl Task {
-    fn label(&self) -> &'static str {
+    fn label(&self, language: Language) -> &'static str {
         match self {
-            Self::Open(_) => "正在读取压缩包",
-            Self::Create { .. } => "正在创建压缩包",
-            Self::CreateVz { .. } => "正在创建 VZ 压缩包",
-            Self::RecommendVzBlockSize { .. } => "正在计算 VZ 最佳块大小",
-            Self::Extract { .. } => "正在解压文件",
-            Self::CreateMinimum { .. } => "正在比较 ZIP / 7Z / VZ 体积",
+            Self::Open(_) => i18n::t(language, "正在读取压缩包"),
+            Self::Create { .. } => i18n::t(language, "正在创建压缩包"),
+            Self::CreateVz { .. } => i18n::t(language, "正在创建 VZ 压缩包"),
+            Self::RecommendVzBlockSize { .. } => i18n::t(language, "正在计算 VZ 最佳块大小"),
+            Self::Extract { .. } => i18n::t(language, "正在解压文件"),
+            Self::CreateMinimum { .. } => i18n::t(language, "正在比较 ZIP / 7Z / VZ 体积"),
         }
     }
 }
 
-fn run_task(task: Task) -> Result<TaskOutcome, String> {
+fn run_task(task: Task, language: Language) -> Result<TaskOutcome, String> {
     match task {
         Task::Open(path) => {
             let summary = open_archive(&path).map_err(|error| error.to_string())?;
@@ -415,7 +462,7 @@ fn run_task(task: Task) -> Result<TaskOutcome, String> {
             parent,
             base_name,
             vz_options,
-        } => create_minimum_archive(&inputs, &parent, &base_name, &vz_options),
+        } => create_minimum_archive(&inputs, &parent, &base_name, &vz_options, language),
     }
 }
 
@@ -424,6 +471,7 @@ fn create_minimum_archive(
     parent: &Path,
     base_name: &str,
     vz_options: &VzOptions,
+    language: Language,
 ) -> Result<TaskOutcome, String> {
     let temp_dir = tempfile::Builder::new()
         .prefix(".voidzip-min-")
@@ -456,12 +504,12 @@ fn create_minimum_archive(
         });
         (
             zip.join()
-                .unwrap_or_else(|_| Err("ZIP 压缩线程异常终止".into())),
+                .unwrap_or_else(|_| Err(i18n::t(language, "ZIP 压缩线程异常终止").to_owned())),
             sevenz
                 .join()
-                .unwrap_or_else(|_| Err("7Z 压缩线程异常终止".into())),
+                .unwrap_or_else(|_| Err(i18n::t(language, "7Z 压缩线程异常终止").to_owned())),
             vz.join()
-                .unwrap_or_else(|_| Err("VZ 压缩线程异常终止".into())),
+                .unwrap_or_else(|_| Err(i18n::t(language, "VZ 压缩线程异常终止").to_owned())),
         )
     });
 
@@ -500,7 +548,7 @@ fn create_minimum_archive(
     let (format, source, algorithm, _) = candidates
         .into_iter()
         .min_by_key(|(_, _, _, size)| *size)
-        .ok_or_else(|| "ZIP、7Z 与 VZ 均无法完成压缩".to_owned())?;
+        .ok_or_else(|| i18n::t(language, "ZIP、7Z 与 VZ 均无法完成压缩").to_owned())?;
     let destination = unique_archive_path(parent, base_name, format);
     copy_file_atomically(source, &destination).map_err(|error| error.to_string())?;
     let summary = open_archive(&destination).map_err(|error| error.to_string())?;
@@ -552,56 +600,84 @@ fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn pick_archive(_state: &mut AppState, tx: &mut Tx) {
+fn pick_archive(state: &mut AppState, tx: &mut Tx) {
+    let language = state.language;
     let options = FileDialogOptions {
-        title: "打开压缩包".into(),
-        confirm_label: Some("打开".into()),
+        title: i18n::t(language, "打开压缩包").into(),
+        confirm_label: Some(i18n::t(language, "打开").into()),
         ..Default::default()
     }
-    .filter("压缩包", SUPPORTED_OPEN_EXTENSIONS);
+    .filter(i18n::t(language, "压缩包"), SUPPORTED_OPEN_EXTENSIONS);
     tx.open_file(options, |state: &mut AppState, result, _| match result {
         Ok(Some(path)) => state.open_path(path),
         Ok(None) => {}
-        Err(error) => state.message = Some(Message::error(format!("无法打开文件选择器：{error}"))),
+        Err(error) => {
+            state.message = Some(Message::error(i18n::format(
+                state.language,
+                "无法打开文件选择器：{error}",
+                &[("error", error.to_string())],
+            )))
+        }
     });
 }
 
-fn pick_create_files(_state: &mut AppState, tx: &mut Tx) {
+fn pick_create_files(state: &mut AppState, tx: &mut Tx) {
+    let language = state.language;
     let options = FileDialogOptions {
-        title: "添加文件".into(),
-        confirm_label: Some("添加".into()),
+        title: i18n::t(language, "添加文件").into(),
+        confirm_label: Some(i18n::t(language, "添加").into()),
         ..Default::default()
     };
     tx.open_files(options, |state: &mut AppState, result, _| match result {
         Ok(Some(paths)) => state.add_inputs(paths),
         Ok(None) => {}
-        Err(error) => state.message = Some(Message::error(format!("无法选择文件：{error}"))),
+        Err(error) => {
+            state.message = Some(Message::error(i18n::format(
+                state.language,
+                "无法选择文件：{error}",
+                &[("error", error.to_string())],
+            )))
+        }
     });
 }
 
-fn pick_create_folder(_state: &mut AppState, tx: &mut Tx) {
+fn pick_create_folder(state: &mut AppState, tx: &mut Tx) {
+    let language = state.language;
     let options = FileDialogOptions {
-        title: "添加文件夹".into(),
-        confirm_label: Some("添加".into()),
+        title: i18n::t(language, "添加文件夹").into(),
+        confirm_label: Some(i18n::t(language, "添加").into()),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut AppState, result, _| match result {
         Ok(Some(path)) => state.add_inputs([path]),
         Ok(None) => {}
-        Err(error) => state.message = Some(Message::error(format!("无法选择文件夹：{error}"))),
+        Err(error) => {
+            state.message = Some(Message::error(i18n::format(
+                state.language,
+                "无法选择文件夹：{error}",
+                &[("error", error.to_string())],
+            )))
+        }
     });
 }
 
-fn pick_extract_folder(_state: &mut AppState, tx: &mut Tx) {
+fn pick_extract_folder(state: &mut AppState, tx: &mut Tx) {
+    let language = state.language;
     let options = FileDialogOptions {
-        title: "选择解压位置".into(),
-        confirm_label: Some("选择".into()),
+        title: i18n::t(language, "选择解压位置").into(),
+        confirm_label: Some(i18n::t(language, "选择").into()),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut AppState, result, _| match result {
         Ok(Some(path)) => state.extract_to(path),
         Ok(None) => {}
-        Err(error) => state.message = Some(Message::error(format!("无法选择文件夹：{error}"))),
+        Err(error) => {
+            state.message = Some(Message::error(i18n::format(
+                state.language,
+                "无法选择文件夹：{error}",
+                &[("error", error.to_string())],
+            )))
+        }
     });
 }
 
@@ -611,7 +687,7 @@ fn save_new_archive(state: &mut AppState, tx: &mut Tx) {
     }
     let format = state.create_format;
     if !format.can_create() {
-        state.message = Some(Message::error("该格式当前仅支持读取"));
+        state.message = Some(Message::error(tr!("该格式当前仅支持读取")));
         return;
     }
 
@@ -624,10 +700,10 @@ fn save_new_archive(state: &mut AppState, tx: &mut Tx) {
         .unwrap_or_else(|| "archive".into());
     let file_name = format!("{base_name}.{}", format.extension());
     let options = FileDialogOptions {
-        title: "保存压缩包".into(),
+        title: i18n::t(state.language, "保存压缩包").into(),
         file_name: Some(file_name),
-        confirm_label: Some("创建".into()),
-        name_field_label: Some("文件名：".into()),
+        confirm_label: Some(i18n::t(state.language, "创建").into()),
+        name_field_label: Some(i18n::t(state.language, "文件名：").into()),
         ..Default::default()
     }
     .filter(format.label(), &[format.extension()]);
@@ -662,7 +738,11 @@ fn save_new_archive(state: &mut AppState, tx: &mut Tx) {
             }
             Ok(None) => {}
             Err(error) => {
-                state.message = Some(Message::error(format!("无法打开保存对话框：{error}")))
+                state.message = Some(Message::error(i18n::format(
+                    state.language,
+                    "无法打开保存对话框：{error}",
+                    &[("error", error.to_string())],
+                )))
             }
         },
     );
@@ -1054,22 +1134,34 @@ fn top_bar(state: &AppState, dark: bool) -> El {
                                 .color(p.accent),
                         ),
                 )
-                .child(small_text("本地压缩工具", 9.8, 500.0, p.text_muted)),
+                .child(small_text(tr!("本地压缩工具"), 9.8, 500.0, p.text_muted)),
         )
         .child(el().w(1.0).h(25.0).fill(p.line_strong))
-        .child(nav_tab(state, dark, "nav-archive", "浏览", Screen::Browse))
-        .child(nav_tab(state, dark, "nav-build", "打包", Screen::Create))
+        .child(nav_tab(
+            state,
+            dark,
+            "nav-archive",
+            tr!("浏览"),
+            Screen::Browse,
+        ))
+        .child(nav_tab(
+            state,
+            dark,
+            "nav-build",
+            tr!("打包"),
+            Screen::Create,
+        ))
         .child(nav_tab(
             state,
             dark,
             "nav-settings",
-            "设置",
+            tr!("设置"),
             Screen::Settings,
         ))
         .child(el().grow(1.0))
         .child(quiet_button(
             "open-archive-top",
-            "打开压缩包",
+            tr!("打开压缩包"),
             dark,
             state.busy,
             |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
@@ -1077,7 +1169,7 @@ fn top_bar(state: &AppState, dark: bool) -> El {
     if state.screen != Screen::Create {
         bar = bar.child(secondary_button(
             "new-archive-top",
-            "新建压缩包",
+            tr!("新建压缩包"),
             dark,
             state.busy,
             |state: &mut AppState, _tx: &mut Tx| {
@@ -1153,7 +1245,12 @@ fn loading_browse(dark: bool) -> El {
                 .child(skeleton(210.0, 14.0, 4.0, dark))
                 .child(skeleton(124.0, 36.0, 8.0, dark)),
         )
-        .child(small_text("正在读取压缩包…", 10.8, 450.0, p.text_muted));
+        .child(small_text(
+            tr!("正在读取压缩包…"),
+            10.8,
+            450.0,
+            p.text_muted,
+        ));
 
     row()
         .key("loading-state")
@@ -1191,7 +1288,7 @@ fn error_banner(message: &Message, dark: bool) -> El {
         .child(
             el().key("dismiss-error")
                 .role("button")
-                .label("关闭错误提示")
+                .label(tr!("关闭错误提示"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .size(26.0, 26.0)
@@ -1228,12 +1325,14 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
         .justify_center()
         .gap(18.0)
         .pr(18.0)
-        .child(display_text("文件归档，\n不必绕路。", 46.0, p.text))
+        .child(display_text(tr!("文件归档，\n不必绕路。"), 46.0, p.text))
         .child(
-            text("打开 ZIP、7Z、RAR 或 VZ 查看内容，或者选择文件直接打包。所有操作都在本机完成。")
-                .font(TextStyle::new(13.0, 430.0).lh(20.0))
-                .color(p.text_soft)
-                .max_w(430.0),
+            text(tr!(
+                "打开 ZIP、7Z、RAR 或 VZ 查看内容，或者选择文件直接打包。所有操作都在本机完成。"
+            ))
+            .font(TextStyle::new(13.0, 430.0).lh(20.0))
+            .color(p.text_soft)
+            .max_w(430.0),
         )
         .child(
             row()
@@ -1241,14 +1340,14 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                 .gap(9.0)
                 .child(primary_button(
                     "pick-archive-hero",
-                    "打开压缩包",
+                    tr!("打开压缩包"),
                     dark,
                     false,
                     |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
                 ))
                 .child(secondary_button(
                     "create-hero",
-                    "新建压缩包",
+                    tr!("新建压缩包"),
                     dark,
                     false,
                     |state: &mut AppState, _tx: &mut Tx| {
@@ -1261,16 +1360,16 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                 .w_full()
                 .gap(24.0)
                 .pt(8.0)
-                .child(meta_block("本地处理", "不上传文件", dark))
-                .child(meta_block("拖放优先", "直接拖入窗口", dark))
-                .child(meta_block("安全解压", "路径穿越校验", dark)),
+                .child(meta_block(tr!("本地处理"), tr!("不上传文件"), dark))
+                .child(meta_block(tr!("拖放优先"), tr!("直接拖入窗口"), dark))
+                .child(meta_block(tr!("安全解压"), tr!("路径穿越校验"), dark)),
         );
 
     let drop_zone =
         col()
             .key("drop-zone")
             .role("group")
-            .label("压缩包拖放区域")
+            .label(tr!("压缩包拖放区域"))
             .w(DROP_ZONE_WIDTH)
             .h_full()
             .min_h(420.0)
@@ -1312,22 +1411,22 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                                     .child(icon(&ARROW_DOWN_ICON, 28.0).color(p.accent)),
                             ),
                     )
-                    .child(heading_text("拖入压缩包", 25.0, p.text))
+                    .child(heading_text(tr!("拖入压缩包"), 25.0, p.text))
                     .child(small_text(
-                        "也可以点击下方按钮选择压缩包",
+                        tr!("也可以点击下方按钮选择压缩包"),
                         11.5,
                         420.0,
                         p.text_soft,
                     ))
                     .child(small_text(
-                        "浏览内容，或解压到独立目录",
+                        tr!("浏览内容，或解压到独立目录"),
                         11.5,
                         420.0,
                         p.text_soft,
                     ))
                     .child(secondary_button(
                         "pick-archive-drop",
-                        "选择压缩包",
+                        tr!("选择压缩包"),
                         dark,
                         false,
                         |state: &mut AppState, tx: &mut Tx| pick_archive(state, tx),
@@ -1339,7 +1438,7 @@ fn empty_browse(dark: bool, drop_active: bool) -> El {
                     .items_center()
                     .child(micro_text("CTRL / CMD + O", p.text_muted))
                     .child(el().grow(1.0))
-                    .child(micro_text("不上传", p.text_muted)),
+                    .child(micro_text(tr!("不上传"), p.text_muted)),
             );
 
     row()
@@ -1477,29 +1576,29 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
             .child(info_line(
-                "文件",
+                tr!("文件"),
                 summary.file_count.to_string(),
                 dark,
                 false,
             ))
             .child(info_line(
-                "原始大小",
+                tr!("原始大小"),
                 format_bytes(summary.total_size),
                 dark,
                 false,
             ))
             .child(info_line(
-                "磁盘大小",
+                tr!("磁盘大小"),
                 format_bytes(summary.archive_size),
                 dark,
                 false,
             ))
             .child(info_line(
-                "压缩数据",
+                tr!("压缩数据"),
                 summary
                     .compressed_size
                     .map(format_bytes)
-                    .unwrap_or_else(|| "未公开".into()),
+                    .unwrap_or_else(|| tr!("未公开").into()),
                 dark,
                 false,
             ))
@@ -1511,7 +1610,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
                         row()
                             .w_full()
                             .items_center()
-                            .child(micro_text("压缩率", p.text_muted))
+                            .child(micro_text(tr!("压缩率"), p.text_muted))
                             .child(el().grow(1.0))
                             .child(mono_text(ratio_text, 11.0, 650.0, p.accent)),
                     )
@@ -1527,9 +1626,9 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
             );
 
     if summary.format == ArchiveFormat::Rar {
-        details = details.child(micro_text("RAR 只读", p.text_muted));
+        details = details.child(micro_text(tr!("RAR 只读"), p.text_muted));
     } else if summary.format == ArchiveFormat::Vz {
-        details = details.child(micro_text("VZ 原生容器 · 3-bit 块算法表", p.accent));
+        details = details.child(micro_text(tr!("VZ 原生容器 · 3-bit 块算法表"), p.accent));
     }
 
     col()
@@ -1549,7 +1648,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
                 .gap(10.0)
                 .child(mono_text(summary.format.label(), 42.0, 800.0, p.accent).grow(1.0))
                 .child(badge(
-                    format!("{} 项", summary.entry_count),
+                    trf!("{count} 项", count = summary.entry_count),
                     p.text_soft,
                     dark,
                 )),
@@ -1567,7 +1666,7 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         .child(
             primary_button(
                 "extract-quick",
-                "快速解压",
+                tr!("快速解压"),
                 dark,
                 state.busy,
                 |state: &mut AppState, _tx: &mut Tx| state.extract_beside_archive(),
@@ -1577,14 +1676,17 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         .child(
             secondary_button(
                 "extract-choose",
-                "选择解压位置",
+                tr!("选择解压位置"),
                 dark,
                 state.busy,
                 |state: &mut AppState, tx: &mut Tx| pick_extract_folder(state, tx),
             )
             .w_full(),
         )
-        .child(micro_text("同名目录自动编号，不覆盖已有内容", p.text_muted))
+        .child(micro_text(
+            tr!("同名目录自动编号，不覆盖已有内容"),
+            p.text_muted,
+        ))
 }
 fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
     let p = palette(dark);
@@ -1597,7 +1699,7 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
     let mut list = col()
         .key("entry-list")
         .role("list")
-        .label("压缩包条目")
+        .label(tr!("压缩包条目"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1605,7 +1707,7 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
         .scroll_edge_fade(18.0);
     if summary.entries.is_empty() {
         list = list.child(col().w_full().h(190.0).center().child(small_text(
-            "这个压缩包没有条目",
+            tr!("这个压缩包没有条目"),
             12.0,
             450.0,
             p.text_muted,
@@ -1650,10 +1752,10 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
                 .gap(12.0)
                 .px(10.0)
                 .child(el().w(38.0))
-                .child(column_header("路径", None, dark, true))
-                .child(column_header("原始", Some(92.0), dark, false))
-                .child(column_header("压缩后", Some(92.0), dark, false))
-                .child(column_header("占比", Some(55.0), dark, false))
+                .child(column_header(tr!("路径"), None, dark, true))
+                .child(column_header(tr!("原始"), Some(92.0), dark, false))
+                .child(column_header(tr!("压缩后"), Some(92.0), dark, false))
+                .child(column_header(tr!("占比"), Some(55.0), dark, false))
                 .child(el().w(28.0)),
         )
         .child(divider(dark))
@@ -1671,7 +1773,11 @@ fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
 fn input_row(index: usize, path: &Path, dark: bool) -> El {
     let p = palette(dark);
     let name = display_name(path);
-    let kind = if path.is_dir() { "文件夹" } else { "文件" };
+    let kind = if path.is_dir() {
+        tr!("文件夹")
+    } else {
+        tr!("文件")
+    };
     row()
         .role("listitem")
         .w_full()
@@ -1698,7 +1804,7 @@ fn input_row(index: usize, path: &Path, dark: bool) -> El {
         .child(
             el().key(format!("remove-input-{index}"))
                 .role("button")
-                .label(format!("移除 {}", path.display()))
+                .label(trf!("移除 {path}", path = path.display()))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .size(26.0, 26.0)
@@ -1720,10 +1826,10 @@ fn input_row(index: usize, path: &Path, dark: bool) -> El {
 fn format_selector(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let detail = match state.create_format {
-        ArchiveFormat::Zip => "Deflate · 兼容性优先",
-        ArchiveFormat::SevenZ => "LZMA2 · 更高压缩率",
-        ArchiveFormat::Vz => "VZ v2 · 块级多算法与 3-bit 算法记录",
-        ArchiveFormat::Rar => "RAR 仅支持读取",
+        ArchiveFormat::Zip => tr!("Deflate · 兼容性优先"),
+        ArchiveFormat::SevenZ => tr!("LZMA2 · 更高压缩率"),
+        ArchiveFormat::Vz => tr!("VZ v2 · 块级多算法与 3-bit 算法记录"),
+        ArchiveFormat::Rar => tr!("RAR 仅支持读取"),
     };
     col()
         .w_full()
@@ -1733,7 +1839,7 @@ fn format_selector(state: &AppState, dark: bool) -> El {
             row()
                 .key("format-selector")
                 .role("radiogroup")
-                .label("压缩格式")
+                .label(tr!("压缩格式"))
                 .w_full()
                 .items_center()
                 .gap(6.0)
@@ -1826,8 +1932,8 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let selected = state.auto_compress;
     let detail = match state.create_format {
-        ArchiveFormat::SevenZ => "试压 5 种算法；较慢，选择最小结果",
-        _ => "试压 6 种算法；较慢，兼容性可能变化",
+        ArchiveFormat::SevenZ => tr!("试压 5 种算法；较慢，选择最小结果"),
+        _ => tr!("试压 6 种算法；较慢，兼容性可能变化"),
     };
     let switch = if selected {
         row()
@@ -1854,7 +1960,7 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
     row()
         .key("auto-compress")
         .role("switch")
-        .label("自动选择最高压缩率")
+        .label(tr!("自动选择最高压缩率"))
         .checked(selected)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -1892,7 +1998,7 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
                 .gap(2.0)
                 .child(
                     small_text(
-                        "自动选择最高压缩率",
+                        tr!("自动选择最高压缩率"),
                         11.2,
                         600.0,
                         if selected { p.accent } else { p.text },
@@ -1917,7 +2023,7 @@ fn create_view(state: &AppState, dark: bool) -> El {
 
     let mut input_list = col()
         .role("list")
-        .label("待压缩项目")
+        .label(tr!("待压缩项目"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1937,9 +2043,9 @@ fn create_view(state: &AppState, dark: bool) -> El {
                         .center()
                         .child(icon(&PLUS_ICON, 20.0).color(p.text_muted)),
                 )
-                .child(heading_text("还没有待压缩项目", 16.0, p.text))
+                .child(heading_text(tr!("还没有待压缩项目"), 16.0, p.text))
                 .child(small_text(
-                    "添加文件或文件夹后即可创建压缩包",
+                    tr!("添加文件或文件夹后即可创建压缩包"),
                     10.8,
                     420.0,
                     p.text_muted,
@@ -1964,20 +2070,20 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 .items_center()
                 .gap(10.0)
                 .child(col().grow(1.0).gap(4.0).child(display_text(
-                    "选择要打包的内容",
+                    tr!("选择要打包的内容"),
                     31.0,
                     p.text,
                 )))
                 .child(secondary_button(
                     "add-files",
-                    "添加文件",
+                    tr!("添加文件"),
                     dark,
                     state.busy,
                     |state: &mut AppState, tx: &mut Tx| pick_create_files(state, tx),
                 ))
                 .child(secondary_button(
                     "add-folder",
-                    "添加文件夹",
+                    tr!("添加文件夹"),
                     dark,
                     state.busy,
                     |state: &mut AppState, tx: &mut Tx| pick_create_folder(state, tx),
@@ -1985,13 +2091,13 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 .child(if !state.create_inputs.is_empty() {
                     quiet_button(
                         "clear-inputs",
-                        "清空",
+                        tr!("清空"),
                         dark,
                         state.busy,
                         |state: &mut AppState, _tx: &mut Tx| {
                             state.create_inputs.clear();
                             state.vz_block_size_note = None;
-                            state.message = Some(Message::info("已清空待压缩项目"));
+                            state.message = Some(Message::info(tr!("已清空待压缩项目")));
                         },
                     )
                 } else {
@@ -2013,12 +2119,15 @@ fn create_view(state: &AppState, dark: bool) -> El {
 
     let strategy = if vz_selected {
         if vz_auto_blocks {
-            format!("{} 自动选码", state.vz_options.search_preset.label())
+            trf!(
+                "{preset} 自动选码",
+                preset = state.vz_options.search_preset.label()
+            )
         } else {
             state.vz_options.archive_codec.label().into()
         }
     } else if state.auto_compress {
-        "自动试压".into()
+        tr!("自动试压").into()
     } else if zip_selected {
         "DEFLATE".into()
     } else {
@@ -2045,9 +2154,9 @@ fn create_view(state: &AppState, dark: bool) -> El {
             auto_compress_toggle(state, dark)
         })
         .child(divider(dark))
-        .child(info_line("压缩", strategy, dark, strategy_emphasis))
+        .child(info_line(tr!("压缩"), strategy, dark, strategy_emphasis))
         .child(info_line(
-            "扩展名",
+            tr!("扩展名"),
             format!(".{}", state.create_format.extension()),
             dark,
             true,
@@ -2068,15 +2177,15 @@ fn create_view(state: &AppState, dark: bool) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(heading_text("打包设置", 23.0, p.text).grow(1.0))
+                .child(heading_text(tr!("打包设置"), 23.0, p.text).grow(1.0))
                 .child(badge(
-                    format!("{} 项", state.create_inputs.len()),
+                    trf!("{count} 项", count = state.create_inputs.len()),
                     p.text_soft,
                     dark,
                 )),
         )
         .child(small_text(
-            "选择格式和压缩策略，然后保存到本地。",
+            tr!("选择格式和压缩策略，然后保存到本地。"),
             10.6,
             420.0,
             p.text_soft,
@@ -2086,14 +2195,14 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .child(
             primary_button(
                 "create-confirm",
-                "创建压缩包",
+                tr!("创建压缩包"),
                 dark,
                 !can_create,
                 |state: &mut AppState, tx: &mut Tx| save_new_archive(state, tx),
             )
             .w_full(),
         )
-        .child(micro_text("后台执行，不阻塞界面", p.text_muted).key("create-footer-note"));
+        .child(micro_text(tr!("后台执行，不阻塞界面"), p.text_muted).key("create-footer-note"));
     row()
         .w_full()
         .h_full()
@@ -2346,7 +2455,7 @@ where
                         .child(step_button(
                             format!("{key}-dec"),
                             "−",
-                            format!("减少 {title}"),
+                            trf!("减少 {title}", title = title),
                             dark,
                             !enabled,
                             on_dec,
@@ -2354,7 +2463,7 @@ where
                         .child(step_button(
                             format!("{key}-inc"),
                             "+",
-                            format!("增加 {title}"),
+                            trf!("增加 {title}", title = title),
                             dark,
                             !enabled,
                             on_inc,
@@ -2392,12 +2501,16 @@ fn settings_tab_button(
         .border(1.0, if active { p.accent.alpha(0.5) } else { p.line })
         .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
         .motion(tok::motion::SNAPPY)
-        .child(small_text(
-            label,
-            11.0,
-            if active { 650.0 } else { 520.0 },
-            if active { p.accent } else { p.text_soft },
-        ))
+        .child(
+            small_text(
+                label,
+                11.0,
+                if active { 650.0 } else { 520.0 },
+                if active { p.accent } else { p.text_soft },
+            )
+            .max_lines(1)
+            .elide_middle(),
+        )
         .on_press(move |state: &mut AppState, _tx: &mut Tx| state.settings_tab = target)
 }
 
@@ -2410,7 +2523,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
     let auto_button = el()
         .key("vz-auto-size")
         .role("button")
-        .label("自动选块大小")
+        .label(tr!("自动选块大小"))
         .focusable(true)
         .cursor(if auto_disabled {
             Cursor::Default
@@ -2429,7 +2542,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
         .opacity(if auto_disabled { 0.4 } else { 1.0 })
         .center()
         .child(small_text(
-            "自动",
+            tr!("自动"),
             10.0,
             650.0,
             if auto_disabled {
@@ -2450,7 +2563,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
     col()
         .key("create-vz-block-size")
         .role("group")
-        .label("块大小")
+        .label(tr!("块大小"))
         .w_full()
         .min_h(58.0)
         .padding(11.0)
@@ -2465,7 +2578,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(
-                    small_text("块大小", 11.4, 620.0, p.text)
+                    small_text(tr!("块大小"), 11.4, 620.0, p.text)
                         .grow(1.0)
                         .min_w(0.0)
                         .max_lines(1)
@@ -2490,7 +2603,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
                 .gap(8.0)
                 .child(
                     small_text(
-                        "MiB；自动按钮比较压缩收益与 3-bit 算法表开销",
+                        tr!("MiB；自动按钮比较压缩收益与 3-bit 算法表开销"),
                         9.6,
                         420.0,
                         p.text_muted,
@@ -2507,7 +2620,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
                         .child(step_button(
                             "create-vz-block-size-dec".into(),
                             "−",
-                            "减少 块大小".into(),
+                            tr!("减少 块大小").into(),
                             dark,
                             !row_enabled,
                             |state: &mut AppState, _tx: &mut Tx| {
@@ -2523,7 +2636,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
                         .child(step_button(
                             "create-vz-block-size-inc".into(),
                             "+",
-                            "增加 块大小".into(),
+                            tr!("增加 块大小").into(),
                             dark,
                             !row_enabled,
                             |state: &mut AppState, _tx: &mut Tx| {
@@ -2553,8 +2666,8 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "create-vz-block",
                 role: "switch",
-                title: "启用块",
-                detail: "按块独立压缩并记录 3-bit 算法；关闭后按固实组整体打包",
+                title: tr!("启用块"),
+                detail: tr!("按块独立压缩并记录 3-bit 算法；关闭后按固实组整体打包"),
                 selected: block_enabled,
                 enabled: !busy,
             },
@@ -2569,8 +2682,8 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "create-vz-auto-codec",
                 role: "switch",
-                title: "每块自动选最高压缩率",
-                detail: "按预设并发试压；关闭后使用打包算法",
+                title: tr!("每块自动选最高压缩率"),
+                detail: tr!("按预设并发试压；关闭后使用打包算法"),
                 selected: options.auto_block_codec,
                 enabled: block_enabled && !busy,
             },
@@ -2582,8 +2695,8 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "create-vz-search-preset",
-            "自动选码预设",
-            "TOP2 快 / TOP4 默认 / 全量 8 算法",
+            tr!("自动选码预设"),
+            tr!("TOP2 快 / TOP4 默认 / 全量 8 算法"),
             step_visual(
                 options.search_preset.label(),
                 dark,
@@ -2609,21 +2722,21 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
     }
 
     panel
-        .child(micro_text("当前 VZ 参数", p.text_muted))
+        .child(micro_text(tr!("当前 VZ 参数"), p.text_muted))
         .child(info_line(
-            "打包算法",
+            tr!("打包算法"),
             options.archive_codec.label().into(),
             dark,
             !options.block_enabled || !options.auto_block_codec,
         ))
         .child(info_line(
-            "压缩等级",
+            tr!("压缩等级"),
             options.compression_level.to_string(),
             dark,
             false,
         ))
         .child(info_line(
-            "字典 / 内存",
+            tr!("字典 / 内存"),
             format!(
                 "{} / {} MiB",
                 options.dictionary_size_mib, options.memory_mib
@@ -2632,22 +2745,27 @@ fn create_vz_controls(state: &AppState, dark: bool) -> El {
             false,
         ))
         .child(info_line(
-            "固实数据",
+            tr!("固实数据"),
             format!("{} MiB", options.solid_data_size_mib),
             dark,
             false,
         ))
         .child(info_line(
-            "线程",
+            tr!("线程"),
             format!("{}", options.threads),
             dark,
             false,
         ))
-        .child(info_line("算法记录", "3 bit / 块".into(), dark, true))
+        .child(info_line(
+            tr!("算法记录"),
+            tr!("3 bit / 块").into(),
+            dark,
+            true,
+        ))
         .child(
             quiet_button(
                 "open-vz-settings",
-                "打开完整 VZ 设置",
+                tr!("打开完整 VZ 设置"),
                 dark,
                 false,
                 |state: &mut AppState, _tx: &mut Tx| {
@@ -2669,15 +2787,15 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         .min_w(0.0)
         .gap(9.0)
         .child(
-            small_text("容器与块", 10.2, 620.0, p.text_muted)
+            small_text(tr!("容器与块"), 10.2, 620.0, p.text_muted)
                 .key("vz-group-core"),
         )
         .child(setting_row(
             SettingSpec {
                 key: "vz-block-enabled",
                 role: "switch",
-                title: "启用块",
-                detail: "按块独立压缩并记录 3-bit 算法；关闭后每个固实组整体打包",
+                title: tr!("启用块"),
+                detail: tr!("按块独立压缩并记录 3-bit 算法；关闭后每个固实组整体打包"),
                 selected: block_enabled,
                 enabled: true,
             },
@@ -2689,8 +2807,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-block-size",
-            "块大小",
-            "MiB；每个压缩块的目标上限",
+            tr!("块大小"),
+            tr!("MiB；每个压缩块的目标上限"),
             step_visual(format!("{} MiB", options.block_size_mib), dark, block_enabled),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.block_size_mib = step_preset(
@@ -2715,8 +2833,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "vz-auto-block-codec",
                 role: "switch",
-                title: "每块自动选最高压缩率",
-                detail: "按预设并发试压，候选输出超过当前最优时立即中止；关闭后使用打包算法",
+                title: tr!("每块自动选最高压缩率"),
+                detail: tr!("按预设并发试压，候选输出超过当前最优时立即中止；关闭后使用打包算法"),
                 selected: options.auto_block_codec,
                 enabled: block_enabled,
             },
@@ -2728,8 +2846,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-search-preset",
-            "自动选码预设",
-            "TOP2: LZMA2 + Brotli；TOP4: 再加 LZMA + PPMd；全量: 全部 8 种",
+            tr!("自动选码预设"),
+            tr!("TOP2: LZMA2 + Brotli；TOP4: 再加 LZMA + PPMd；全量: 全部 8 种"),
             step_visual(
                 options.search_preset.label(),
                 dark,
@@ -2746,8 +2864,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-archive-codec",
-            "打包压缩算法",
-            "默认 Zstd；也用于单算法块与 Stored 块的算法记录",
+            tr!("打包压缩算法"),
+            tr!("默认 Zstd；也用于单算法块与 Stored 块的算法记录"),
             step_visual(options.archive_codec.label(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.archive_codec = state.vz_options.archive_codec.previous();
@@ -2758,8 +2876,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-level",
-            "压缩等级",
-            "0-9；Zstd 与 Brotli 会映射到各自等价等级",
+            tr!("压缩等级"),
+            tr!("0-9；Zstd 与 Brotli 会映射到各自等价等级"),
             step_visual(options.compression_level.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.compression_level = step_preset(
@@ -2778,8 +2896,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-dictionary",
-            "字典大小",
-            "用于 LZMA/LZMA2 字典与 PPMd 模型内存",
+            tr!("字典大小"),
+            tr!("用于 LZMA/LZMA2 字典与 PPMd 模型内存"),
             step_visual(format!("{} MiB", options.dictionary_size_mib), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.dictionary_size_mib = step_preset(
@@ -2800,8 +2918,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-solid-size",
-            "固实数据大小",
-            "相邻文件组成固实组的原始数据上限（MiB）",
+            tr!("固实数据大小"),
+            tr!("相邻文件组成固实组的原始数据上限（MiB）"),
             step_visual(format!("{} MiB", options.solid_data_size_mib), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.solid_data_size_mib = step_preset(
@@ -2822,8 +2940,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-threads",
-            "CPU 线程数",
-            "并行压缩块；单块 Zstd/LZMA2 也可使用多线程",
+            tr!("CPU 线程数"),
+            tr!("并行压缩块；单块 Zstd/LZMA2 也可使用多线程"),
             step_visual(options.threads.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.threads = step_preset(THREAD_PRESETS, state.vz_options.threads, -1);
@@ -2834,8 +2952,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-memory",
-            "内存预算",
-            "并发工作线程与字典工作区预算（MiB）",
+            tr!("内存预算"),
+            tr!("并发工作线程与字典工作区预算（MiB）"),
             step_visual(format!("{} MiB", options.memory_mib), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.memory_mib = step_preset(MEMORY_PRESETS, state.vz_options.memory_mib, -1);
@@ -2846,7 +2964,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(
             small_text(
-                "自动选块大小按钮位于新建 VZ 打包页，会真实比较候选块大小的最终归档体积与 3-bit 算法表字节。",
+                tr!("自动选块大小按钮位于新建 VZ 打包页，会真实比较候选块大小的最终归档体积与 3-bit 算法表字节。"),
                 9.5,
                 440.0,
                 p.text_muted,
@@ -2856,11 +2974,11 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
             .max_lines(2),
         )
         .child(divider(dark))
-        .child(small_text("算法专属设置", 10.2, 620.0, p.text_muted))
+        .child(small_text(tr!("算法专属设置"), 10.2, 620.0, p.text_muted))
         .child(stepper_control_row(
             "vz-lzma-lc",
             "LZMA literal context bits",
-            "lc：0-4；与 lp 之和不超过 4",
+            tr!("lc：0-4；与 lp 之和不超过 4"),
             step_visual(options.lzma_lc.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.lzma_lc = step_preset(&[0_u8, 1, 2, 3, 4], state.vz_options.lzma_lc, -1);
@@ -2874,7 +2992,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         .child(stepper_control_row(
             "vz-lzma-lp",
             "LZMA literal position bits",
-            "lp：0-4；超出 lc + lp 上限时自动收敛",
+            tr!("lp：0-4；超出 lc + lp 上限时自动收敛"),
             step_visual(options.lzma_lp.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.lzma_lp = step_preset(&[0_u8, 1, 2, 3, 4], state.vz_options.lzma_lp, -1);
@@ -2888,7 +3006,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         .child(stepper_control_row(
             "vz-lzma-pb",
             "LZMA position bits",
-            "pb：0-4；位置状态上下文位数",
+            tr!("pb：0-4；位置状态上下文位数"),
             step_visual(options.lzma_pb.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.lzma_pb = step_preset(&[0_u8, 1, 2, 3, 4], state.vz_options.lzma_pb, -1);
@@ -2899,8 +3017,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-zstd-window",
-            "Zstd 窗口大小",
-            "窗口对数 10-27；越大越耗内存",
+            tr!("Zstd 窗口大小"),
+            tr!("窗口对数 10-27；越大越耗内存"),
             step_visual(format!("2^{} ({})", options.zstd_window_log, format_bytes(1_u64 << options.zstd_window_log)), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.zstd_window_log = step_preset(
@@ -2921,8 +3039,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-brotli-window",
-            "Brotli 窗口大小",
-            "lgwin 10-24；Brotli 质量由压缩等级映射",
+            tr!("Brotli 窗口大小"),
+            tr!("lgwin 10-24；Brotli 质量由压缩等级映射"),
             step_visual(format!("2^{} ({})", options.brotli_lgwin, format_bytes(1_u64 << options.brotli_lgwin)), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.brotli_lgwin = step_preset(
@@ -2943,8 +3061,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-ppmd-order",
-            "PPMd 阶数",
-            "2-16；阶数越高上下文越精确",
+            tr!("PPMd 阶数"),
+            tr!("2-16；阶数越高上下文越精确"),
             step_visual(options.ppmd_order.to_string(), dark, true),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.ppmd_order = step_preset(&[2_u8, 4, 6, 8, 10, 12, 16], state.vz_options.ppmd_order, -1);
@@ -2957,7 +3075,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(
             small_text(
-                "DEFLATE 使用压缩等级；LZ4 与 Snappy 保持内置高速策略。",
+                tr!("DEFLATE 使用压缩等级；LZ4 与 Snappy 保持内置高速策略。"),
                 9.5,
                 440.0,
                 p.text_muted,
@@ -2966,13 +3084,13 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
             .max_lines(2),
         )
         .child(divider(dark))
-        .child(small_text("高级", 10.2, 620.0, p.text_muted))
+        .child(small_text(tr!("高级"), 10.2, 620.0, p.text_muted))
         .child(setting_row(
             SettingSpec {
                 key: "vz-bcj2-auto",
                 role: "switch",
-                title: "BCJ2 预处理过滤器",
-                detail: "检测到 PE/ELF/Mach-O 可执行文件时尝试 x86 分支转换；默认打开",
+                title: tr!("BCJ2 预处理过滤器"),
+                detail: tr!("检测到 PE/ELF/Mach-O 可执行文件时尝试 x86 分支转换；默认打开"),
                 selected: options.bcj2_auto,
                 enabled: true,
             },
@@ -2985,8 +3103,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "vz-extension-sort",
                 role: "switch",
-                title: "按扩展名排序",
-                detail: "压缩前按扩展名与路径稳定排序，让相似内容进入同一固实组；默认打开",
+                title: tr!("按扩展名排序"),
+                detail: tr!("压缩前按扩展名与路径稳定排序，让相似内容进入同一固实组；默认打开"),
                 selected: options.extension_sort,
                 enabled: true,
             },
@@ -3000,7 +3118,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
                 key: "vz-bt4",
                 role: "switch",
                 title: "Binary Tree 4-byte",
-                detail: "LZMA/LZMA2 使用 BT4 匹配器；关闭后改用 HC4；默认打开",
+                detail: tr!("LZMA/LZMA2 使用 BT4 匹配器；关闭后改用 HC4；默认打开"),
                 selected: options.bt4,
                 enabled: true,
             },
@@ -3013,8 +3131,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "vz-delta-auto",
                 role: "switch",
-                title: "Delta 过滤器",
-                detail: "检测到音频/视频文件时尝试差分预处理；默认打开",
+                title: tr!("Delta 过滤器"),
+                detail: tr!("检测到音频/视频文件时尝试差分预处理；默认打开"),
                 selected: options.delta_auto,
                 enabled: true,
             },
@@ -3025,8 +3143,8 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         ))
         .child(stepper_control_row(
             "vz-delta-distance",
-            "Delta 距离",
-            "1-256；仅当 Delta 过滤器启用时生效",
+            tr!("Delta 距离"),
+            tr!("1-256；仅当 Delta 过滤器启用时生效"),
             step_visual(options.delta_distance.to_string(), dark, options.delta_auto),
             |state: &mut AppState, _tx: &mut Tx| {
                 state.vz_options.delta_distance = step_preset(
@@ -3048,10 +3166,10 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
 
     content = content.child(
         small_text(
-            format!(
-                "当前打包算法：{} · 压缩等级 {}",
-                options.archive_codec.label(),
-                options.compression_level
+            trf!(
+                "当前打包算法：{codec} · 压缩等级 {level}",
+                codec = options.archive_codec.label(),
+                level = options.compression_level
             ),
             9.4,
             460.0,
@@ -3072,7 +3190,7 @@ fn apply_vz_settings(state: &mut AppState, _tx: &mut Tx) {
             state.vz_options = options;
             state.vz_options_saved = options;
             state.vz_block_size_note = None;
-            state.message = Some(Message::success("VZ 格式设置已保存到当前用户配置"));
+            state.message = Some(Message::success(tr!("VZ 格式设置已保存到当前用户配置")));
         }
         Err(error) => {
             state.message = Some(Message::error(error));
@@ -3081,7 +3199,7 @@ fn apply_vz_settings(state: &mut AppState, _tx: &mut Tx) {
 }
 fn apply_shell_menu_settings(state: &mut AppState, tx: &mut Tx) {
     if !shell_menu::supported() {
-        state.message = Some(Message::error("当前系统不支持 Windows 右键菜单"));
+        state.message = Some(Message::error(tr!("当前系统不支持 Windows 右键菜单")));
         return;
     }
     let config = state.shell_menu_config;
@@ -3089,9 +3207,9 @@ fn apply_shell_menu_settings(state: &mut AppState, tx: &mut Tx) {
         Ok(()) => {
             state.shell_menu_saved = config;
             state.message = Some(Message::success(if config.enabled {
-                "右键菜单配置已应用；资源管理器会读取新配置"
+                tr!("右键菜单配置已应用；资源管理器会读取新配置")
             } else {
-                "右键菜单已关闭并移除"
+                tr!("右键菜单已关闭并移除")
             }));
         }
         Err(error) => state.message = Some(Message::error(error)),
@@ -3102,26 +3220,29 @@ fn apply_shell_menu_settings(state: &mut AppState, tx: &mut Tx) {
 fn settings_view(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
     let tabs = settings_tab_bar(state, dark);
-    let is_vz = state.settings_tab == SettingsTab::Vz;
-    let subtitle = if is_vz {
-        "配置自研 VZ v2 的块策略、打包算法、资源预算与高级过滤器。"
-    } else {
-        "管理 Windows 右键菜单。配置只写入当前用户，不需要管理员权限。"
+    let subtitle = match state.settings_tab {
+        SettingsTab::General => tr!("选择界面语言并立即应用。"),
+        SettingsTab::ShellMenu => {
+            tr!("管理 Windows 右键菜单。配置只写入当前用户，不需要管理员权限。")
+        }
+        SettingsTab::Vz => {
+            tr!("配置自研 VZ v2 的块策略、打包算法、资源预算与高级过滤器。")
+        }
     };
-    let scroll = if is_vz {
-        vz_settings_scroll(state, dark)
-    } else {
-        shell_settings_scroll(state, dark)
+    let scroll = match state.settings_tab {
+        SettingsTab::General => language_settings_scroll(state, dark),
+        SettingsTab::ShellMenu => shell_settings_scroll(state, dark),
+        SettingsTab::Vz => vz_settings_scroll(state, dark),
     };
-    let footer = if is_vz {
-        vz_settings_footer(state, dark)
-    } else {
-        shell_settings_footer(state, dark)
+    let footer = match state.settings_tab {
+        SettingsTab::General => language_settings_footer(state, dark),
+        SettingsTab::ShellMenu => shell_settings_footer(state, dark),
+        SettingsTab::Vz => vz_settings_footer(state, dark),
     };
-    let right = if is_vz {
-        vz_settings_panel(state, dark)
-    } else {
-        shell_settings_panel(state, dark)
+    let right = match state.settings_tab {
+        SettingsTab::General => language_settings_panel(state, dark),
+        SettingsTab::ShellMenu => shell_settings_panel(state, dark),
+        SettingsTab::Vz => vz_settings_panel(state, dark),
     };
 
     let left = col()
@@ -3131,7 +3252,7 @@ fn settings_view(state: &AppState, dark: bool) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .gap(11.0)
-        .child(display_text("设置", 31.0, p.text))
+        .child(display_text(tr!("设置"), 31.0, p.text))
         .child(tabs)
         .child(small_text(subtitle, 10.8, 420.0, p.text_soft).max_lines(2))
         .child(scroll)
@@ -3149,34 +3270,208 @@ fn settings_view(state: &AppState, dark: bool) -> El {
 
 fn settings_tab_bar(state: &AppState, dark: bool) -> El {
     let p = palette(dark);
+    let is_general = state.settings_tab == SettingsTab::General;
     let is_vz = state.settings_tab == SettingsTab::Vz;
+    let is_shell = state.settings_tab == SettingsTab::ShellMenu;
+    let marker = if is_general {
+        state.language.code()
+    } else if is_vz {
+        "VZ v2"
+    } else {
+        "HKCU"
+    };
     row()
         .key("settings-tabs")
         .role("tablist")
-        .label("设置分区")
+        .label(tr!("设置分区"))
         .w_full()
         .items_center()
         .gap(8.0)
         .child(settings_tab_button(
+            "settings-tab-general",
+            tr!("通用"),
+            is_general,
+            dark,
+            SettingsTab::General,
+        ))
+        .child(settings_tab_button(
             "settings-tab-shell",
-            "右键菜单",
-            !is_vz,
+            tr!("右键菜单"),
+            is_shell,
             dark,
             SettingsTab::ShellMenu,
         ))
         .child(settings_tab_button(
             "settings-tab-vz",
-            "VZ 格式",
+            tr!("VZ 格式"),
             is_vz,
             dark,
             SettingsTab::Vz,
         ))
         .child(el().grow(1.0))
-        .child(badge(
-            if is_vz { "VZ v2" } else { "HKCU" },
-            p.text_soft,
+        .child(badge(marker, p.text_soft, dark))
+}
+
+fn language_option_button(language: Language, current: bool, dark: bool) -> El {
+    let p = palette(dark);
+    el().key(format!("language-option-{}", language.code()))
+        .role("radio")
+        .label(trf!("切换到 {language}", language = language.native_name()))
+        .checked(current)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(40.0)
+        .px(12.0)
+        .radius(7.0)
+        .items_center()
+        .justify_center()
+        .fill(if current {
+            p.accent.alpha(0.12)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.text.alpha(0.05))
+        .press(p.text.alpha(0.08))
+        .border(1.0, if current { p.accent.alpha(0.5) } else { p.line })
+        .focus_ring(1.5, 3.0, p.accent.alpha(0.55))
+        .motion(tok::motion::SNAPPY)
+        .child(
+            small_text(
+                language.native_name(),
+                11.0,
+                if current { 650.0 } else { 520.0 },
+                if current { p.accent } else { p.text },
+            )
+            .max_lines(1)
+            .elide_middle(),
+        )
+        .on_press(move |state: &mut AppState, _tx: &mut Tx| state.set_language(language))
+}
+
+fn language_settings_scroll(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    let mut grid = col().w_full().gap(8.0);
+    for pair in Language::ALL.chunks(2) {
+        let mut line = row().w_full().items_center().gap(8.0);
+        for &language in pair {
+            line = line.child(language_option_button(
+                language,
+                language == state.language,
+                dark,
+            ));
+        }
+        grid = grid.child(line);
+    }
+    col()
+        .key("settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(18.0)
+        .child(small_text(tr!("界面语言"), 10.2, 620.0, p.text_muted))
+        .child(
+            small_text(
+                tr!("选择界面显示语言；切换后立即生效并保存到当前用户配置。"),
+                9.6,
+                420.0,
+                p.text_muted,
+            )
+            .max_lines(3),
+        )
+        .child(grid)
+        .child(
+            small_text(
+                tr!("技术名称（ZIP、7Z、VZ、LZMA2、BCJ2 等）保持标准写法。"),
+                9.4,
+                420.0,
+                p.text_muted,
+            )
+            .max_lines(3),
+        )
+}
+
+fn language_settings_footer(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    row()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(
+            small_text(
+                tr!("语言设置会立即应用到全部界面与状态栏。"),
+                10.4,
+                480.0,
+                p.text_muted,
+            )
+            .grow(1.0)
+            .max_lines(1)
+            .elide_middle(),
+        )
+        .child(badge(state.language.code(), p.text_soft, dark))
+}
+
+fn language_settings_panel(state: &AppState, dark: bool) -> El {
+    let p = palette(dark);
+    let language = state.language;
+    let direction = if language.is_rtl() {
+        tr!("从右到左")
+    } else {
+        tr!("从左到右")
+    };
+    col()
+        .key("settings-panel")
+        .w(SIDE_PANEL_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(11.0)
+        .fill(p.panel_alt)
+        .corners(PANEL_CORNERS)
+        .border(1.0, p.line)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(heading_text(tr!("语言"), 23.0, p.text).grow(1.0))
+                .child(badge(language.code(), p.text_soft, dark)),
+        )
+        .child(divider(dark))
+        .child(info_line(
+            tr!("当前语言"),
+            format!("{} · {}", language.native_name(), language.code()),
             dark,
+            true,
         ))
+        .child(info_line(
+            tr!("支持语言"),
+            tr!("10 种语言").into(),
+            dark,
+            false,
+        ))
+        .child(info_line(tr!("文本方向"), direction.into(), dark, false))
+        .child(info_line(
+            tr!("保存位置"),
+            tr!("当前用户配置").into(),
+            dark,
+            false,
+        ))
+        .child(el().grow(1.0))
+        .child(
+            small_text(
+                tr!("界面翻译与技术文案均随语言包本地加载，不使用在线翻译服务。"),
+                9.8,
+                420.0,
+                p.text_muted,
+            )
+            .key("language-settings-note")
+            .w_full()
+            .max_lines(5),
+        )
 }
 
 fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
@@ -3194,8 +3489,8 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "shell-menu-enabled",
                 role: "switch",
-                title: "启用 VoidZip 右键菜单",
-                detail: "在 Windows 10/11 文件与文件夹右键菜单中显示 VoidZip 子菜单",
+                title: tr!("启用 VoidZip 右键菜单"),
+                detail: tr!("在 Windows 10/11 文件与文件夹右键菜单中显示 VoidZip 子菜单"),
                 selected: config.enabled,
                 enabled: true,
             },
@@ -3204,13 +3499,13 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
                 state.shell_menu_config.enabled = !state.shell_menu_config.enabled;
             },
         ))
-        .child(small_text("子菜单命令", 10.2, 620.0, p.text_muted))
+        .child(small_text(tr!("子菜单命令"), 10.2, 620.0, p.text_muted))
         .child(setting_row(
             SettingSpec {
                 key: "shell-menu-open-ui",
                 role: "checkbox",
-                title: "打开压缩界面",
-                detail: "打开 VoidZip 打包页并预填所选内容",
+                title: tr!("打开压缩界面"),
+                detail: tr!("打开 VoidZip 打包页并预填所选内容"),
                 selected: config.open_interface,
                 enabled: config.enabled,
             },
@@ -3223,8 +3518,8 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "shell-menu-zip",
                 role: "checkbox",
-                title: "压缩为 ZIP",
-                detail: "直接在所选位置创建标准 ZIP 压缩包",
+                title: tr!("压缩为 ZIP"),
+                detail: tr!("直接在所选位置创建标准 ZIP 压缩包"),
                 selected: config.compress_zip,
                 enabled: config.enabled,
             },
@@ -3237,8 +3532,8 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "shell-menu-7z",
                 role: "checkbox",
-                title: "压缩为 7Z",
-                detail: "直接在所选位置创建标准 7Z 压缩包",
+                title: tr!("压缩为 7Z"),
+                detail: tr!("直接在所选位置创建标准 7Z 压缩包"),
                 selected: config.compress_7z,
                 enabled: config.enabled,
             },
@@ -3251,8 +3546,8 @@ fn shell_settings_scroll(state: &AppState, dark: bool) -> El {
             SettingSpec {
                 key: "shell-menu-min",
                 role: "checkbox",
-                title: "压缩为最小",
-                detail: "分别评估 ZIP、7Z 与 VZ 自动择优结果，保留更小的文件",
+                title: tr!("压缩为最小"),
+                detail: tr!("分别评估 ZIP、7Z 与 VZ 自动择优结果，保留更小的文件"),
                 selected: config.compress_minimum,
                 enabled: config.enabled,
             },
@@ -3275,15 +3570,15 @@ fn shell_settings_footer(state: &AppState, dark: bool) -> El {
         .gap(10.0)
         .child(
             text(if invalid {
-                "至少需要启用一个子菜单命令"
+                tr!("至少需要启用一个子菜单命令")
             } else if dirty {
-                "当前修改尚未应用"
+                tr!("当前修改尚未应用")
             } else if !shell_menu::supported() {
-                "当前系统不支持右键菜单集成"
+                tr!("当前系统不支持右键菜单集成")
             } else if state.shell_menu_saved.enabled {
-                "资源管理器会读取当前配置"
+                tr!("资源管理器会读取当前配置")
             } else {
-                "右键菜单当前处于关闭状态"
+                tr!("右键菜单当前处于关闭状态")
             })
             .font(TextStyle::new(
                 10.4,
@@ -3302,7 +3597,7 @@ fn shell_settings_footer(state: &AppState, dark: bool) -> El {
         )
         .child(secondary_button(
             "shell-menu-open-folder",
-            "打开应用目录",
+            tr!("打开应用目录"),
             dark,
             !shell_menu::supported(),
             |state: &mut AppState, tx: &mut Tx| match shell_menu::application_directory() {
@@ -3316,7 +3611,7 @@ fn shell_settings_footer(state: &AppState, dark: bool) -> El {
         ))
         .child(primary_button(
             "shell-menu-apply",
-            "应用配置",
+            tr!("应用配置"),
             dark,
             invalid || !shell_menu::supported(),
             |state: &mut AppState, tx: &mut Tx| apply_shell_menu_settings(state, tx),
@@ -3333,11 +3628,11 @@ fn shell_settings_panel(state: &AppState, dark: bool) -> El {
         0
     };
     let (status, status_color) = if dirty {
-        ("待应用", p.accent)
+        (tr!("待应用"), p.accent)
     } else if state.shell_menu_saved.enabled {
-        ("已启用", p.success)
+        (tr!("已启用"), p.success)
     } else {
-        ("未启用", p.text_soft)
+        (tr!("未启用"), p.text_soft)
     };
 
     col()
@@ -3355,15 +3650,25 @@ fn shell_settings_panel(state: &AppState, dark: bool) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(heading_text("集成状态", 23.0, p.text).grow(1.0))
+                .child(heading_text(tr!("集成状态"), 23.0, p.text).grow(1.0))
                 .child(badge(status, status_color, dark)),
         )
         .child(divider(dark))
-        .child(info_line("支持系统", "Windows 10 / 11".into(), dark, false))
-        .child(info_line("作用范围", "当前用户".into(), dark, false))
-        .child(info_line("注册位置", "HKCU".into(), dark, false))
         .child(info_line(
-            "可见命令",
+            tr!("支持系统"),
+            "Windows 10 / 11".into(),
+            dark,
+            false,
+        ))
+        .child(info_line(
+            tr!("作用范围"),
+            tr!("当前用户").into(),
+            dark,
+            false,
+        ))
+        .child(info_line(tr!("注册位置"), "HKCU".into(), dark, false))
+        .child(info_line(
+            tr!("可见命令"),
             format!("{} / 4", visible_command_count),
             dark,
             visible_command_count > 0,
@@ -3371,7 +3676,7 @@ fn shell_settings_panel(state: &AppState, dark: bool) -> El {
         .child(el().grow(1.0))
         .child(
             small_text(
-                "修改后点击“应用配置”才会写入注册表。关闭总开关会移除 VoidZip 菜单。",
+                tr!("修改后点击“应用配置”才会写入注册表。关闭总开关会移除 VoidZip 菜单。"),
                 9.8,
                 420.0,
                 p.text_muted,
@@ -3403,9 +3708,9 @@ fn vz_settings_footer(state: &AppState, dark: bool) -> El {
         .gap(10.0)
         .child(
             text(if dirty {
-                "当前修改尚未保存"
+                tr!("当前修改尚未保存")
             } else {
-                "VZ 配置会用于新建与“压缩为最小”"
+                tr!("VZ 配置会用于新建与“压缩为最小”")
             })
             .font(TextStyle::new(10.4, if dirty { 560.0 } else { 480.0 }))
             .color(if dirty { p.accent } else { p.text_muted })
@@ -3415,7 +3720,7 @@ fn vz_settings_footer(state: &AppState, dark: bool) -> El {
         )
         .child(secondary_button(
             "vz-settings-open-create",
-            "去创建 VZ",
+            tr!("去创建 VZ"),
             dark,
             false,
             |state: &mut AppState, _tx: &mut Tx| {
@@ -3425,7 +3730,7 @@ fn vz_settings_footer(state: &AppState, dark: bool) -> El {
         ))
         .child(primary_button(
             "vz-settings-apply",
-            "保存配置",
+            tr!("保存配置"),
             dark,
             false,
             |state: &mut AppState, tx: &mut Tx| apply_vz_settings(state, tx),
@@ -3437,9 +3742,9 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
     let options = state.vz_options.normalized();
     let dirty = options != state.vz_options_saved.normalized();
     let (status, status_color) = if dirty {
-        ("待保存", p.accent)
+        (tr!("待保存"), p.accent)
     } else {
-        ("已就绪", p.success)
+        (tr!("已就绪"), p.success)
     };
     let raw_bound = if options.block_enabled {
         options.block_size_bytes().min(options.solid_size_bytes())
@@ -3449,18 +3754,18 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
     let workers = options.effective_workers(raw_bound);
     let block_policy = if options.block_enabled {
         if options.auto_block_codec {
-            format!("{} 并发选码", options.search_preset.label())
+            trf!("{preset} 并发选码", preset = options.search_preset.label())
         } else {
-            "固定算法".into()
+            tr!("固定算法").into()
         }
     } else {
-        "关闭块".into()
+        tr!("关闭块").into()
     };
     let filter_summary = match (options.bcj2_auto, options.delta_auto) {
         (true, true) => "BCJ2 + Delta",
         (true, false) => "BCJ2",
         (false, true) => "Delta",
-        (false, false) => "关闭",
+        (false, false) => tr!("关闭"),
     };
 
     let details = col()
@@ -3471,75 +3776,85 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
         .gap(9.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(14.0)
-        .child(info_line("容器版本", "VZ v2".into(), dark, false))
-        .child(info_line("算法记录", "3 bit / 块".into(), dark, true))
+        .child(info_line(tr!("容器版本"), "VZ v2".into(), dark, false))
         .child(info_line(
-            "打包算法",
+            tr!("算法记录"),
+            tr!("3 bit / 块").into(),
+            dark,
+            true,
+        ))
+        .child(info_line(
+            tr!("打包算法"),
             options.archive_codec.label().into(),
             dark,
             !options.block_enabled || !options.auto_block_codec,
         ))
-        .child(info_line("块策略", block_policy, dark, true))
+        .child(info_line(tr!("块策略"), block_policy, dark, true))
         .child(info_line(
-            "自动预设",
-            format!(
-                "{} · {} 候选",
-                options.search_preset.label(),
-                options.search_preset.codecs().len()
+            tr!("自动预设"),
+            trf!(
+                "{preset} · {count} 候选",
+                preset = options.search_preset.label(),
+                count = options.search_preset.codecs().len()
             ),
             dark,
             options.block_enabled && options.auto_block_codec,
         ))
         .child(info_line(
-            "块大小",
+            tr!("块大小"),
             if options.block_enabled {
                 format!("{} MiB", options.block_size_mib)
             } else {
-                "按固实组".into()
+                tr!("按固实组").into()
             },
             dark,
             false,
         ))
         .child(info_line(
-            "固实数据",
+            tr!("固实数据"),
             format!("{} MiB", options.solid_data_size_mib),
             dark,
             false,
         ))
         .child(info_line(
-            "字典大小",
+            tr!("字典大小"),
             format!("{} MiB", options.dictionary_size_mib),
             dark,
             false,
         ))
         .child(info_line(
-            "压缩等级",
+            tr!("压缩等级"),
             options.compression_level.to_string(),
             dark,
             false,
         ))
         .child(info_line(
-            "CPU 线程",
+            tr!("CPU 线程"),
             format!("{}", options.threads),
             dark,
             false,
         ))
         .child(info_line(
-            "实际并行",
-            format!("{} 工作线程", workers),
+            tr!("实际并行"),
+            trf!("{workers} 工作线程", workers = workers),
             dark,
             true,
         ))
         .child(info_line(
-            "内存预算",
+            tr!("内存预算"),
             format!("{} MiB", options.memory_mib),
             dark,
             false,
         ))
-        .child(info_line("过滤候选", filter_summary.into(), dark, false))
         .child(info_line(
-            "BT4 匹配器",
-            if options.bt4 { "开启" } else { "HC4" }.into(),
+            tr!("过滤候选"),
+            filter_summary.into(),
+            dark,
+            false,
+        ))
+        .child(info_line(
+            tr!("BT4 匹配器"),
+            if options.bt4 { tr!("开启") } else { "HC4" }.into(),
             dark,
             false,
         ));
@@ -3558,14 +3873,14 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(heading_text("VZ 概览", 23.0, p.text).grow(1.0))
+                .child(heading_text(tr!("VZ 概览"), 23.0, p.text).grow(1.0))
                 .child(badge(status, status_color, dark)),
         )
         .child(divider(dark))
         .child(details)
         .child(
             small_text(
-                "修改会同步到新建页。点击“保存配置”写入当前用户 JSON 配置；自动块大小按钮在新建 VZ 时可用。",
+                tr!("修改会同步到新建页。点击“保存配置”写入当前用户 JSON 配置；自动块大小按钮在新建 VZ 时可用。"),
                 9.8,
                 420.0,
                 p.text_muted,
@@ -3581,20 +3896,20 @@ fn status_bar(state: &AppState, dark: bool) -> El {
         match message.tone {
             MessageTone::Info => (message.text.clone(), p.text_muted),
             MessageTone::Success => (message.text.clone(), p.success),
-            MessageTone::Error => ("操作未完成".into(), p.danger),
+            MessageTone::Error => (tr!("操作未完成").into(), p.danger),
         }
     } else if state.busy {
         let dots = ".".repeat((state.spinner_step % 4) as usize);
         (
             format!(
                 "{}{}",
-                state.task_label.as_deref().unwrap_or("处理中"),
+                state.task_label.as_deref().unwrap_or(tr!("处理中")),
                 dots
             ),
             p.accent,
         )
     } else {
-        ("就绪".into(), p.text_muted)
+        (tr!("就绪").into(), p.text_muted)
     };
 
     let mut left = row()
@@ -3617,7 +3932,7 @@ fn status_bar(state: &AppState, dark: bool) -> El {
         left = left.child(
             el().key("reveal-output")
                 .role("button")
-                .label("显示输出位置")
+                .label(tr!("显示输出位置"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(6.0)
@@ -3625,7 +3940,7 @@ fn status_bar(state: &AppState, dark: bool) -> El {
                 .radius(3.0)
                 .hover(p.text.alpha(0.04))
                 .focus_ring(1.0, 2.0, p.accent.alpha(0.55))
-                .child(micro_text("显示位置", p.accent))
+                .child(micro_text(tr!("显示位置"), p.accent))
                 .on_press(|state: &mut AppState, tx: &mut Tx| {
                     if let Some(path) = &state.last_output {
                         let target = if path.is_dir() {
@@ -3649,10 +3964,14 @@ fn status_bar(state: &AppState, dark: bool) -> El {
         .gap(10.0)
         .px(2.0)
         .child(left)
-        .child(micro_text("本地处理 / ZIP / 7Z / RAR / VZ", p.text_muted))
+        .child(micro_text(
+            tr!("本地处理 / ZIP / 7Z / RAR / VZ"),
+            p.text_muted,
+        ))
 }
 
 fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    i18n::set_active(state.language);
     let dark = cx.system_dark();
     let p = palette(dark);
 
@@ -3719,6 +4038,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .fill(Color::TRANSPARENT)
             .border(1.0, p.line),
     );
+    let root = if state.language.is_rtl() {
+        root.dir(Direction::Rtl)
+    } else {
+        root.dir(Direction::Ltr)
+    };
     root.child(shell)
 }
 
@@ -3783,7 +4107,7 @@ fn app_spec() -> AppSpec<AppState> {
                 state.archive_path = Some(PathBuf::from("D:/Projects/voidzip-demo.zip"));
                 state.summary = Some(demo_summary());
                 state.screen = Screen::Browse;
-                state.message = Some(Message::success("压缩包已载入"));
+                state.message = Some(Message::success(tr!("压缩包已载入")));
             }),
             ("create", |state| {
                 state.screen = Screen::Create;
@@ -3798,20 +4122,24 @@ fn app_spec() -> AppSpec<AppState> {
                 state.archive_path = Some(PathBuf::from("D:/Projects/voidzip-demo.zip"));
                 state.summary = Some(demo_summary());
                 state.busy = true;
-                state.task_label = Some("正在解压文件".into());
+                state.task_label = Some(tr!("正在解压文件").into());
                 state.spinner_step = 2;
             }),
             ("loading", |state| {
                 state.busy = true;
-                state.task_label = Some("正在读取压缩包".into());
+                state.task_label = Some(tr!("正在读取压缩包").into());
                 state.spinner_step = 2;
             }),
             ("error", |state| {
                 state.archive_path = Some(PathBuf::from("D:/Projects/broken-archive.zip"));
                 state.summary = Some(demo_summary());
-                state.message = Some(Message::error(
-                    "无法读取压缩包：文件已损坏或扩展名与内容不匹配",
-                ));
+                state.message = Some(Message::error(tr!(
+                    "无法读取压缩包：文件已损坏或扩展名与内容不匹配"
+                )));
+            }),
+            ("settings-general", |state| {
+                state.screen = Screen::Settings;
+                state.settings_tab = SettingsTab::General;
             }),
             ("settings", |state| {
                 state.screen = Screen::Settings;
@@ -3848,7 +4176,8 @@ fn app_spec() -> AppSpec<AppState> {
                     PathBuf::from("D:/Projects/voidzip/Cargo.toml"),
                     PathBuf::from("D:/Projects/voidzip/README.md"),
                 ];
-                state.vz_block_size_note = Some("已比较 4 个候选 · 3 块 · 3-bit 算法表 2 B".into());
+                state.vz_block_size_note =
+                    Some(tr!("已比较 4 个候选 · 3 块 · 3-bit 算法表 2 B").into());
             }),
             ("settings-vz", |state| {
                 state.screen = Screen::Settings;
@@ -3940,15 +4269,16 @@ fn state_from_shell_args(args: &[std::ffi::OsString]) -> Option<AppState> {
     state.add_inputs(paths);
     state.screen = Screen::Create;
     if state.create_inputs.is_empty() {
-        state.message = Some(Message::error("右键菜单没有传入选中的文件或文件夹"));
+        state.message = Some(Message::error(tr!("右键菜单没有传入选中的文件或文件夹")));
         return Some(state);
     }
 
     match action {
         ShellAction::OpenInterface => {
-            state.message = Some(Message::info(format!(
-                "已从右键菜单添加 {} 个项目",
-                state.create_inputs.len()
+            state.message = Some(Message::info(i18n::format(
+                state.language,
+                "已从右键菜单添加 {count} 个项目",
+                &[("count", state.create_inputs.len().to_string())],
             )));
         }
         ShellAction::CompressZip => {
@@ -3998,6 +4328,7 @@ fn run_app(initial_state: Option<AppState>) {
 }
 
 fn main() {
+    i18n::set_active(app_settings::load_language());
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     if let Some(exit_code) = cli::try_run(&args) {
@@ -4013,9 +4344,9 @@ fn main() {
             .any(|arg| arg.to_string_lossy() == "--install-shell-menu")
         {
             match shell_menu::install_current_user() {
-                Ok(()) => println!("VoidZip 右键菜单已启用。"),
+                Ok(()) => println!("{}", tr!("VoidZip 右键菜单已启用。")),
                 Err(error) => {
-                    eprintln!("启用右键菜单失败：{error}");
+                    eprintln!("{}", trf!("启用右键菜单失败：{error}", error = error));
                     std::process::exit(1);
                 }
             }
@@ -4026,9 +4357,9 @@ fn main() {
             .any(|arg| arg.to_string_lossy() == "--uninstall-shell-menu")
         {
             match shell_menu::uninstall_current_user() {
-                Ok(()) => println!("VoidZip 右键菜单已移除。"),
+                Ok(()) => println!("{}", tr!("VoidZip 右键菜单已移除。")),
                 Err(error) => {
-                    eprintln!("移除右键菜单失败：{error}");
+                    eprintln!("{}", trf!("移除右键菜单失败：{error}", error = error));
                     std::process::exit(1);
                 }
             }
@@ -4130,8 +4461,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("report.txt");
         std::fs::write(&file, b"voidzip report ".repeat(2048)).unwrap();
-        let outcome =
-            create_minimum_archive(&[file], temp.path(), "report", &VzOptions::default()).unwrap();
+        let outcome = create_minimum_archive(
+            &[file],
+            temp.path(),
+            "report",
+            &VzOptions::default(),
+            Language::ZhCn,
+        )
+        .unwrap();
         let TaskOutcome::Created {
             path,
             summary,
@@ -4163,6 +4500,111 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
         assert_eq!(runtime.state.screen, Screen::Browse);
+    }
+
+    #[test]
+    fn language_switch_updates_ui_and_message_immediately() {
+        let mut runtime = runtime();
+        runtime.update(|state, _| {
+            state.screen = Screen::Settings;
+            state.settings_tab = SettingsTab::General;
+        });
+        runtime.frame(1.0 / 60.0);
+
+        let (x, y) = runtime.find("language-option-es").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.language, Language::Es);
+        assert_eq!(
+            runtime.state.message.as_ref().unwrap().text,
+            "Idioma de la interfaz actualizado y guardado"
+        );
+        assert!(runtime.find("settings-tab-general").is_some());
+
+        let (x, y) = runtime.find("language-option-ar").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0 / 60.0);
+        assert_eq!(runtime.state.language, Language::Ar);
+        assert_eq!(i18n::active(), Language::Ar);
+        assert!(runtime.find("settings-panel").is_some());
+    }
+
+    #[test]
+    fn all_languages_render_without_fixed_overflow_at_minimum_window() {
+        let mut runtime = runtime_at((960.0, 640.0), 1.25);
+        let mut clock = 0.0_f64;
+        for (index, language) in Language::ALL.into_iter().enumerate() {
+            runtime.update(|state, _| {
+                state.language = language;
+                state.screen = Screen::Create;
+                state.settings_tab = SettingsTab::General;
+                state.create_format = ArchiveFormat::Vz;
+                state.create_inputs = vec![
+                    PathBuf::from("D:/Projects/voidzip/src"),
+                    PathBuf::from("D:/Projects/voidzip/Cargo.toml"),
+                    PathBuf::from("D:/Projects/voidzip/README.md"),
+                ];
+                state.archive_path = Some(PathBuf::from("D:/Projects/voidzip-demo.zip"));
+                state.summary = Some(demo_summary());
+                state.message = Some(Message::success(i18n::t(language, "压缩包已载入")));
+                state.vz_block_size_note =
+                    Some(i18n::t(language, "已比较 4 个候选 · 3 块 · 3-bit 算法表 2 B").to_owned());
+                state.busy = false;
+            });
+
+            clock += 0.1;
+            runtime.frame(clock);
+            assert_within(&runtime, "top-bar", "shell");
+            assert_within(&runtime, "open-archive-top", "top-bar");
+            assert_within(&runtime, "build-main", "content-area");
+            assert_within(&runtime, "build-scroll", "build-settings");
+            assert_within(&runtime, "create-confirm", "build-settings");
+            assert_within(&runtime, "create-footer-note", "build-settings");
+
+            runtime.update(|state, _| state.screen = Screen::Browse);
+            clock += 0.1;
+            runtime.frame(clock);
+            assert_within(&runtime, "summary-panel", "content-area");
+            assert_within(&runtime, "summary-scroll", "summary-panel");
+            assert_within(&runtime, "extract-quick", "summary-panel");
+            assert_within(&runtime, "extract-choose", "summary-panel");
+            assert_within(&runtime, "archive-main", "content-area");
+
+            runtime.update(|state, _| {
+                state.screen = Screen::Settings;
+                state.settings_tab = SettingsTab::General;
+            });
+            clock += 0.1;
+            runtime.frame(clock);
+            assert_within(&runtime, "settings-main", "content-area");
+            assert_within(&runtime, "settings-tabs", "settings-main");
+            assert_within(&runtime, "settings-scroll", "settings-main");
+            assert_within(&runtime, "settings-panel", "content-area");
+            assert_within(&runtime, "language-option-zh-CN", "settings-scroll");
+            assert_within(&runtime, "language-settings-note", "settings-panel");
+            assert_within(&runtime, "status-bar", "shell");
+
+            runtime.update(|state, _| state.settings_tab = SettingsTab::ShellMenu);
+            clock += 0.1;
+            runtime.frame(clock);
+            assert_within(&runtime, "settings-tab-shell", "settings-main");
+            assert_within(&runtime, "settings-scroll", "settings-main");
+            assert_within(&runtime, "shell-menu-apply", "settings-main");
+            assert_within(&runtime, "settings-note", "settings-panel");
+
+            runtime.update(|state, _| state.settings_tab = SettingsTab::Vz);
+            clock += 0.1;
+            runtime.frame(clock);
+            assert_within(&runtime, "settings-tab-vz", "settings-main");
+            assert_within(&runtime, "settings-scroll", "settings-main");
+            assert_within(&runtime, "vz-settings-apply", "settings-main");
+            assert_within(&runtime, "vz-settings-note", "settings-panel");
+            assert_within(&runtime, "vz-settings-summary-scroll", "settings-panel");
+
+            let _ = index;
+        }
     }
 
     #[test]

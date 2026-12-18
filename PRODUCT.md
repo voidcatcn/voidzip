@@ -29,9 +29,9 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 - 桌面应用，使用原生窗口、文件选择器和拖放操作。
 - 主要处理用户机器上的文件、文件夹、压缩包和解压目录。
 - 文件不经过云端服务。
-- 当前界面语言为简体中文。
+- 界面支持 10 种语言（简体中文、English、हिन्दी、Español、العربية、Français、বাংলা、Português (Brasil)、Русский、اردو），阿拉伯语和乌尔都语使用 RTL 布局。
 - Rune 提供 Windows、macOS、Linux 等平台能力；首发平台优先级尚未确认。
-- VZ 设置保存于当前用户 JSON：Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`，其他平台使用各自用户配置目录。
+- VZ 设置保存于当前用户 JSON：Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`；界面语言保存为同目录 `language.json`；其他平台使用各自用户配置目录。
 
 ## Capabilities and Constraints
 
@@ -60,7 +60,8 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 - 重名顶层项目自动去重。
 - 快捷键：Ctrl/Command + O 打开归档，Ctrl/Command + N 新建。
 - Windows 资源管理器右键菜单：应用内设置页可管理总开关与四项子命令（打开压缩界面、压缩为 ZIP、压缩为 7Z、压缩为最小），使用当前用户 HKCU 的 IExplorerCommand；“压缩为最小”比较 ZIP、7Z、VZ 并让 VZ 使用已保存配置。
-- 设置页分区：“右键菜单”和“VZ 格式”。界面在 960×640 + 125% 文本缩放下保持无固定元素溢出。
+- 设置页分区：“通用”“右键菜单”和“VZ 格式”。“通用”可即时切换 10 种语言并持久化，阿拉伯语/乌尔都语启用 RTL 镜像。
+- i18n：本地嵌入 `locales/*.json` 人工翻译目录，源文案通过 `src/i18n.rs` 加载；支持占位符一致性测试、英语/中文回退和 `VOIDZIP_LANG` 覆盖。界面在 960×640 + 125% 文本缩放及全部 10 种语言下保持无固定元素溢出。
 
 开放决策：
 
@@ -74,15 +75,16 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 
 - 产品名：VoidZip。
 - 本地处理、不上传文件是已表达的产品承诺。
-- 界面使用简体中文。
+- 界面支持 10 种语言，阿拉伯语与乌尔都语正确镜像 RTL；技术名称保持标准写法。
 - 只把已经实现并经过测试的 VZ 能力描述为可用功能。
 
 ## Evidence on Hand
 
-- README.md：能力矩阵、运行方式、验证命令、场景与结构。
+- README.md 与 `docs/README.*.md`：10 种语言的完整项目说明、能力矩阵、i18n、CLI、验证与结构。
 - docs/VZ_FORMAT.md：VZ v2 文件头、压缩/紧凑索引、3-bit 算法表、块记录、过滤器、压缩策略与安全规范。
 - src/archive/vz/：VZ 选项、格式、编解码、过滤器、规划与创建/解压实现及测试。
-- src/app_settings.rs：当前用户 VZ 配置持久化。
+- src/app_settings.rs：当前用户 VZ 与语言配置持久化。
+- src/i18n.rs、locales/：10 语言枚举、目录加载、占位符格式化、RTL 元数据与翻译数据。
 - src/archive.rs、archive/zip.rs、archive/sevenz.rs、archive/rar.rs：格式识别、统一归档 API 与各后端能力事实。
 - src/main.rs：Rune UI、文件对话框、后台任务、设置页与界面测试。
 - windows/shell、scripts/：Windows 右键菜单扩展与启用/移除脚本。
@@ -101,4 +103,4 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 
 ## Accessibility & Inclusion
 
-正式的 WCAG 或平台无障碍标准尚未确认。当前实现已有键盘焦点、焦点环、基础可访问性语义、明确按钮标签（如“自动选块大小”）和无头交互测试；后续界面变更应保留这些能力，并继续支持键盘操作与清晰状态反馈。
+正式的 WCAG 或平台无障碍标准尚未确认。当前实现已有键盘焦点、焦点环、基础可访问性语义、明确按钮标签（如“自动选块大小”）、RTL 镜像、10 语言最小窗口无溢出测试和无头交互测试；后续界面变更应保留这些能力，并继续支持键盘操作与清晰状态反馈。
