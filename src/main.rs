@@ -1053,6 +1053,26 @@ fn badge(label: impl Into<String>, color: Color, _dark: bool) -> El {
         .child(micro_text(label, color))
 }
 
+fn panel_heading(
+    title: impl Into<String>,
+    badge_label: impl Into<String>,
+    badge_color: Color,
+    dark: bool,
+) -> El {
+    let p = palette(dark);
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            heading_text(title, 23.0, p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(2),
+        )
+        .child(badge(badge_label, badge_color, dark).key("panel-badge"))
+}
+
 fn logo(dark: bool) -> El {
     let p = palette(dark);
     el().size(40.0, 40.0)
@@ -1548,14 +1568,19 @@ fn info_line(label: &'static str, value: String, dark: bool, emphasis: bool) -> 
     row()
         .w_full()
         .items_center()
-        .child(micro_text(label, p.text_muted))
+        .gap(6.0)
+        .child(micro_text(label, p.text_muted).max_w(96.0).max_lines(3))
         .child(el().grow(1.0))
-        .child(mono_text(
-            value,
-            11.5,
-            if emphasis { 680.0 } else { 520.0 },
-            if emphasis { p.accent } else { p.text },
-        ))
+        .child(
+            mono_text(
+                value,
+                11.5,
+                if emphasis { 680.0 } else { 520.0 },
+                if emphasis { p.accent } else { p.text },
+            )
+            .max_w(142.0)
+            .max_lines(3),
+        )
 }
 
 fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
@@ -1683,10 +1708,11 @@ fn summary_panel(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
             )
             .w_full(),
         )
-        .child(micro_text(
-            tr!("同名目录自动编号，不覆盖已有内容"),
-            p.text_muted,
-        ))
+        .child(
+            micro_text(tr!("同名目录自动编号，不覆盖已有内容"), p.text_muted)
+                .w_full()
+                .max_lines(3),
+        )
 }
 fn archive_view(state: &AppState, summary: &ArchiveSummary, dark: bool) -> El {
     let p = palette(dark);
@@ -1875,8 +1901,7 @@ fn format_selector(state: &AppState, dark: bool) -> El {
             small_text(detail, 10.0, 420.0, p.text_muted)
                 .key("format-detail")
                 .w_full()
-                .max_lines(1)
-                .elide_middle(),
+                .max_lines(2),
         )
 }
 
@@ -2003,10 +2028,9 @@ fn auto_compress_toggle(state: &AppState, dark: bool) -> El {
                         600.0,
                         if selected { p.accent } else { p.text },
                     )
-                    .max_lines(1)
-                    .elide_middle(),
+                    .max_lines(2),
                 )
-                .child(small_text(detail, 9.6, 420.0, p.text_muted).max_lines(2)),
+                .child(small_text(detail, 9.6, 420.0, p.text_muted).max_lines(3)),
         )
         .child(switch.shrink())
         .on_press(|state: &mut AppState, _tx: &mut Tx| {
@@ -2057,6 +2081,38 @@ fn create_view(state: &AppState, dark: bool) -> El {
         }
     }
 
+    let mut create_actions = row()
+        .key("build-actions")
+        .items_center()
+        .gap(10.0)
+        .child(secondary_button(
+            "add-files",
+            tr!("添加文件"),
+            dark,
+            state.busy,
+            |state: &mut AppState, tx: &mut Tx| pick_create_files(state, tx),
+        ))
+        .child(secondary_button(
+            "add-folder",
+            tr!("添加文件夹"),
+            dark,
+            state.busy,
+            |state: &mut AppState, tx: &mut Tx| pick_create_folder(state, tx),
+        ));
+    if !state.create_inputs.is_empty() {
+        create_actions = create_actions.child(quiet_button(
+            "clear-inputs",
+            tr!("清空"),
+            dark,
+            state.busy,
+            |state: &mut AppState, _tx: &mut Tx| {
+                state.create_inputs.clear();
+                state.vz_block_size_note = None;
+                state.message = Some(Message::info(tr!("已清空待压缩项目")));
+            },
+        ));
+    }
+
     let left = col()
         .key("build-main")
         .grow(1.0)
@@ -2066,43 +2122,20 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .gap(13.0)
         .child(
             row()
+                .key("build-header")
                 .w_full()
                 .items_center()
+                .flex_wrap()
                 .gap(10.0)
-                .child(col().grow(1.0).gap(4.0).child(display_text(
-                    tr!("选择要打包的内容"),
-                    31.0,
-                    p.text,
-                )))
-                .child(secondary_button(
-                    "add-files",
-                    tr!("添加文件"),
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, tx: &mut Tx| pick_create_files(state, tx),
-                ))
-                .child(secondary_button(
-                    "add-folder",
-                    tr!("添加文件夹"),
-                    dark,
-                    state.busy,
-                    |state: &mut AppState, tx: &mut Tx| pick_create_folder(state, tx),
-                ))
-                .child(if !state.create_inputs.is_empty() {
-                    quiet_button(
-                        "clear-inputs",
-                        tr!("清空"),
-                        dark,
-                        state.busy,
-                        |state: &mut AppState, _tx: &mut Tx| {
-                            state.create_inputs.clear();
-                            state.vz_block_size_note = None;
-                            state.message = Some(Message::info(tr!("已清空待压缩项目")));
-                        },
-                    )
-                } else {
-                    el().w(0.0)
-                }),
+                .child(
+                    col()
+                        .key("build-title")
+                        .grow(1.0)
+                        .min_w(320.0)
+                        .gap(4.0)
+                        .child(display_text(tr!("选择要打包的内容"), 31.0, p.text).max_lines(2)),
+                )
+                .child(create_actions),
         )
         .child(
             col()
@@ -2172,24 +2205,22 @@ fn create_view(state: &AppState, dark: bool) -> El {
         .fill(p.panel_alt)
         .corners(PANEL_CORNERS)
         .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(heading_text(tr!("打包设置"), 23.0, p.text).grow(1.0))
-                .child(badge(
-                    trf!("{count} 项", count = state.create_inputs.len()),
-                    p.text_soft,
-                    dark,
-                )),
-        )
-        .child(small_text(
-            tr!("选择格式和压缩策略，然后保存到本地。"),
-            10.6,
-            420.0,
+        .child(panel_heading(
+            tr!("打包设置"),
+            trf!("{count} 项", count = state.create_inputs.len()),
             p.text_soft,
+            dark,
         ))
+        .child(
+            small_text(
+                tr!("选择格式和压缩策略，然后保存到本地。"),
+                10.6,
+                420.0,
+                p.text_soft,
+            )
+            .w_full()
+            .max_lines(2),
+        )
         .child(settings_scroll)
         .child(divider(dark))
         .child(
@@ -2306,12 +2337,8 @@ where
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(
-                    small_text(title, 11.6, 620.0, p.text)
-                        .max_lines(1)
-                        .elide_middle(),
-                )
-                .child(small_text(detail, 9.8, 420.0, p.text_muted).max_lines(2)),
+                .child(small_text(title, 11.6, 620.0, p.text).max_lines(2))
+                .child(small_text(detail, 9.8, 420.0, p.text_muted).max_lines(4)),
         )
         .child(switch_visual(format!("{key}-switch"), selected, dark))
         .on_press(on_press)
@@ -2431,8 +2458,7 @@ where
                     small_text(title, 11.4, 620.0, p.text)
                         .grow(1.0)
                         .min_w(0.0)
-                        .max_lines(1)
-                        .elide_middle(),
+                        .max_lines(2),
                 )
                 .child(mono_text(value, 10.8, 650.0, p.text).shrink().max_lines(1)),
         )
@@ -2445,7 +2471,7 @@ where
                     small_text(detail, 9.6, 420.0, p.text_muted)
                         .grow(1.0)
                         .min_w(0.0)
-                        .max_lines(2),
+                        .max_lines(4),
                 )
                 .child(
                     row()
@@ -2487,6 +2513,7 @@ fn settings_tab_button(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(32.0)
+        .min_w(84.0)
         .px(12.0)
         .radius(6.0)
         .items_center()
@@ -2508,8 +2535,7 @@ fn settings_tab_button(
                 if active { 650.0 } else { 520.0 },
                 if active { p.accent } else { p.text_soft },
             )
-            .max_lines(1)
-            .elide_middle(),
+            .max_lines(1),
         )
         .on_press(move |state: &mut AppState, _tx: &mut Tx| state.settings_tab = target)
 }
@@ -2610,7 +2636,7 @@ fn auto_block_size_row(state: &AppState, dark: bool) -> El {
                     )
                     .grow(1.0)
                     .min_w(0.0)
-                    .max_lines(2),
+                    .max_lines(3),
                 )
                 .child(
                     row()
@@ -3177,8 +3203,7 @@ fn vz_settings_content(state: &AppState, dark: bool) -> El {
         )
         .key("vz-settings-inline-note")
         .w_full()
-        .max_lines(1)
-        .elide_middle(),
+        .max_lines(2),
     );
     content
 }
@@ -3344,8 +3369,7 @@ fn language_option_button(language: Language, current: bool, dark: bool) -> El {
                 if current { 650.0 } else { 520.0 },
                 if current { p.accent } else { p.text },
             )
-            .max_lines(1)
-            .elide_middle(),
+            .max_lines(1),
         )
         .on_press(move |state: &mut AppState, _tx: &mut Tx| state.set_language(language))
 }
@@ -3407,9 +3431,10 @@ fn language_settings_footer(state: &AppState, dark: bool) -> El {
                 480.0,
                 p.text_muted,
             )
+            .key("language-settings-footer-note")
             .grow(1.0)
-            .max_lines(1)
-            .elide_middle(),
+            .min_w(0.0)
+            .max_lines(2),
         )
         .child(badge(state.language.code(), p.text_soft, dark))
 }
@@ -3432,14 +3457,12 @@ fn language_settings_panel(state: &AppState, dark: bool) -> El {
         .fill(p.panel_alt)
         .corners(PANEL_CORNERS)
         .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(heading_text(tr!("语言"), 23.0, p.text).grow(1.0))
-                .child(badge(language.code(), p.text_soft, dark)),
-        )
+        .child(panel_heading(
+            tr!("语言"),
+            language.code(),
+            p.text_soft,
+            dark,
+        ))
         .child(divider(dark))
         .child(info_line(
             tr!("当前语言"),
@@ -3591,9 +3614,10 @@ fn shell_settings_footer(state: &AppState, dark: bool) -> El {
             } else {
                 p.text_muted
             })
+            .key("shell-settings-footer-note")
             .grow(1.0)
-            .max_lines(1)
-            .elide_middle(),
+            .min_w(0.0)
+            .max_lines(2),
         )
         .child(secondary_button(
             "shell-menu-open-folder",
@@ -3645,14 +3669,7 @@ fn shell_settings_panel(state: &AppState, dark: bool) -> El {
         .fill(p.panel_alt)
         .corners(PANEL_CORNERS)
         .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(heading_text(tr!("集成状态"), 23.0, p.text).grow(1.0))
-                .child(badge(status, status_color, dark)),
-        )
+        .child(panel_heading(tr!("集成状态"), status, status_color, dark))
         .child(divider(dark))
         .child(info_line(
             tr!("支持系统"),
@@ -3714,9 +3731,10 @@ fn vz_settings_footer(state: &AppState, dark: bool) -> El {
             })
             .font(TextStyle::new(10.4, if dirty { 560.0 } else { 480.0 }))
             .color(if dirty { p.accent } else { p.text_muted })
+            .key("vz-settings-footer-note")
             .grow(1.0)
-            .max_lines(1)
-            .elide_middle(),
+            .min_w(0.0)
+            .max_lines(2),
         )
         .child(secondary_button(
             "vz-settings-open-create",
@@ -3868,14 +3886,7 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
         .fill(p.panel_alt)
         .corners(PANEL_CORNERS)
         .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(heading_text(tr!("VZ 概览"), 23.0, p.text).grow(1.0))
-                .child(badge(status, status_color, dark)),
-        )
+        .child(panel_heading(tr!("VZ 概览"), status, status_color, dark))
         .child(divider(dark))
         .child(details)
         .child(
@@ -3923,10 +3934,10 @@ fn status_bar(state: &AppState, dark: bool) -> El {
         )
         .child(
             text(message)
+                .key("status-message")
                 .font(TextStyle::new(10.4, 440.0))
                 .color(color)
-                .max_lines(1)
-                .elide_middle(),
+                .truncate(),
         );
     if state.last_output.is_some() {
         left = left.child(
@@ -4559,9 +4570,17 @@ mod tests {
             assert_within(&runtime, "top-bar", "shell");
             assert_within(&runtime, "open-archive-top", "top-bar");
             assert_within(&runtime, "build-main", "content-area");
+            assert_within(&runtime, "build-header", "build-main");
+            assert_within(&runtime, "build-title", "build-header");
+            assert_within(&runtime, "build-actions", "build-header");
+            assert_within(&runtime, "add-files", "build-header");
+            assert_within(&runtime, "add-folder", "build-header");
+            assert_within(&runtime, "clear-inputs", "build-header");
             assert_within(&runtime, "build-scroll", "build-settings");
+            assert_within(&runtime, "panel-badge", "build-settings");
             assert_within(&runtime, "create-confirm", "build-settings");
             assert_within(&runtime, "create-footer-note", "build-settings");
+            assert_within(&runtime, "status-message", "status-bar");
 
             runtime.update(|state, _| state.screen = Screen::Browse);
             clock += 0.1;
@@ -4582,8 +4601,10 @@ mod tests {
             assert_within(&runtime, "settings-tabs", "settings-main");
             assert_within(&runtime, "settings-scroll", "settings-main");
             assert_within(&runtime, "settings-panel", "content-area");
+            assert_within(&runtime, "language-settings-footer-note", "settings-main");
             assert_within(&runtime, "language-option-zh-CN", "settings-scroll");
             assert_within(&runtime, "language-settings-note", "settings-panel");
+            assert_within(&runtime, "panel-badge", "settings-panel");
             assert_within(&runtime, "status-bar", "shell");
 
             runtime.update(|state, _| state.settings_tab = SettingsTab::ShellMenu);
@@ -4592,7 +4613,9 @@ mod tests {
             assert_within(&runtime, "settings-tab-shell", "settings-main");
             assert_within(&runtime, "settings-scroll", "settings-main");
             assert_within(&runtime, "shell-menu-apply", "settings-main");
+            assert_within(&runtime, "shell-settings-footer-note", "settings-main");
             assert_within(&runtime, "settings-note", "settings-panel");
+            assert_within(&runtime, "panel-badge", "settings-panel");
 
             runtime.update(|state, _| state.settings_tab = SettingsTab::Vz);
             clock += 0.1;
@@ -4600,8 +4623,10 @@ mod tests {
             assert_within(&runtime, "settings-tab-vz", "settings-main");
             assert_within(&runtime, "settings-scroll", "settings-main");
             assert_within(&runtime, "vz-settings-apply", "settings-main");
+            assert_within(&runtime, "vz-settings-footer-note", "settings-main");
             assert_within(&runtime, "vz-settings-note", "settings-panel");
             assert_within(&runtime, "vz-settings-summary-scroll", "settings-panel");
+            assert_within(&runtime, "panel-badge", "settings-panel");
 
             let _ = index;
         }
@@ -4629,11 +4654,19 @@ mod tests {
         assert_within(&runtime, "status-bar", "shell");
         assert_within(&runtime, "build-main", "content-area");
         assert_within(&runtime, "build-settings", "content-area");
+        assert_within(&runtime, "build-header", "build-main");
+        assert_within(&runtime, "build-title", "build-header");
+        assert_within(&runtime, "build-actions", "build-header");
+        assert_within(&runtime, "add-files", "build-header");
+        assert_within(&runtime, "add-folder", "build-header");
+        assert_within(&runtime, "clear-inputs", "build-header");
         assert_within(&runtime, "build-scroll", "build-settings");
+        assert_within(&runtime, "panel-badge", "build-settings");
         assert_within(&runtime, "auto-compress", "build-scroll");
         assert_within(&runtime, "auto-compress-switch", "auto-compress");
         assert_within(&runtime, "create-confirm", "build-settings");
         assert_within(&runtime, "create-footer-note", "build-settings");
+        assert_within(&runtime, "status-message", "status-bar");
 
         runtime.update(|state, _| {
             state.create_format = ArchiveFormat::Vz;
