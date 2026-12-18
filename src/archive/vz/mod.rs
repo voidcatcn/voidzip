@@ -1,4 +1,4 @@
-//! Native VZ v1 archive backend.
+//! Native VZ v1/v2 archive backend.
 
 mod codec;
 mod filter;
@@ -45,6 +45,7 @@ struct CompressedBlockFile {
     index: usize,
     logical_offset: u64,
     raw_size: u64,
+    filtered_size: Option<u64>,
     raw_crc32: u32,
     stored_crc32: u32,
     codec: ArchiveCodec,
@@ -60,6 +61,7 @@ struct BlockChoice {
     codec: ArchiveCodec,
     stored: bool,
     filter: filter::FilterFlags,
+    filtered_size: Option<u64>,
     delta_distance: u16,
     codec_prop: u8,
     bytes: Vec<u8>,
@@ -141,6 +143,9 @@ fn create_entry_archive(
                 codec: block.codec,
                 stored: block.stored,
                 filter_bcj2: block.filter.bcj2,
+                filtered_size: block.filtered_size,
+                filter_bcj_arch: block.filter.bcj_arch,
+                bcj2_split: block.filter.bcj2_split,
                 filter_delta: block.filter.delta,
                 delta_distance: block.delta_distance,
                 codec_prop: block.codec_prop,
@@ -288,6 +293,7 @@ fn process_block(
         index: spec.index,
         logical_offset: spec.logical_offset,
         raw_size: spec.raw_size,
+        filtered_size: choice.filtered_size,
         raw_crc32,
         stored_crc32,
         codec: choice.codec,
@@ -317,7 +323,7 @@ fn choose_block_compression(
     let raw_len = raw.len();
 
     let mut last_error: Option<ArchiveError> = None;
-    let mut filtered_inputs: Vec<(filter::FilterFlags, Option<Vec<u8>>)> =
+    let mut filtered_inputs: Vec<(filter::FilterFlags, Option<filter::FilteredBlock>)> =
         Vec::with_capacity(filters.len());
     for filter_flags in filters {
         if filter_flags.is_none() {
@@ -332,11 +338,25 @@ fn choose_block_compression(
 
     let mut tasks = Vec::with_capacity(filtered_inputs.len() * codecs.len());
     for (filter_flags, filtered) in &filtered_inputs {
-        let input = filtered.as_deref().unwrap_or(&raw);
+        let (input, filtered_size) = match filtered {
+            None => (CandidateInput::Whole(raw.as_slice()), None),
+            Some(filter::FilteredBlock::Whole(bytes)) => {
+                let filtered_size = if filter_flags.bcj2 && !filter_flags.bcj2_split {
+                    Some(bytes.len() as u64)
+                } else {
+                    None
+                };
+                (CandidateInput::Whole(bytes.as_slice()), filtered_size)
+            }
+            Some(filter::FilteredBlock::Bcj2(streams)) => {
+                (CandidateInput::Bcj2(streams.as_slice()), None)
+            }
+        };
         for &codec in &codecs {
             tasks.push(CandidateTask {
                 codec,
                 filter: *filter_flags,
+                filtered_size,
                 delta_distance: if filter_flags.delta {
                     options.delta_distance
                 } else {
@@ -373,6 +393,7 @@ fn choose_block_compression(
         codec: options.archive_codec,
         stored: true,
         filter: filter::FilterFlags::NONE,
+        filtered_size: None,
         delta_distance: 0,
         codec_prop: 0,
         bytes: raw,
@@ -385,11 +406,18 @@ struct SelectionState {
 }
 
 #[derive(Clone, Copy)]
+enum CandidateInput<'a> {
+    Whole(&'a [u8]),
+    Bcj2(&'a [Vec<u8>]),
+}
+
+#[derive(Clone, Copy)]
 struct CandidateTask<'a> {
     codec: ArchiveCodec,
     filter: filter::FilterFlags,
+    filtered_size: Option<u64>,
     delta_distance: u16,
-    input: &'a [u8],
+    input: CandidateInput<'a>,
 }
 
 #[derive(Default)]
@@ -419,13 +447,23 @@ fn run_candidate_tasks(
                     let Some(&task) = tasks.get(index) else {
                         break;
                     };
-                    match codec::encode_with_limit(
-                        task.codec,
-                        task.input,
-                        options,
-                        intra_workers,
-                        Arc::clone(&state.limit),
-                    ) {
+                    let encoded = match task.input {
+                        CandidateInput::Whole(data) => codec::encode_with_limit(
+                            task.codec,
+                            data,
+                            options,
+                            intra_workers,
+                            Arc::clone(&state.limit),
+                        ),
+                        CandidateInput::Bcj2(streams) => codec::encode_bcj2_split_with_limit(
+                            task.codec,
+                            streams,
+                            options,
+                            intra_workers,
+                            Arc::clone(&state.limit),
+                        ),
+                    };
+                    match encoded {
                         Ok(codec::EncodeOutcome::Finished { bytes, codec_prop }) => {
                             let mut guard = state
                                 .best
@@ -440,6 +478,7 @@ fn run_candidate_tasks(
                                     codec: task.codec,
                                     stored: false,
                                     filter: task.filter,
+                                    filtered_size: task.filtered_size,
                                     delta_distance: task.delta_distance,
                                     codec_prop,
                                     bytes,
@@ -702,16 +741,51 @@ fn decode_block(archive: &mut File, block: &BlockRecord, options: &VzOptions) ->
 
     let raw = if block.stored {
         stored
-    } else {
-        let filtered = codec::decode(
+    } else if block.filter_bcj2 && block.bcj2_split {
+        let streams = codec::decode_bcj2_split_streams(
             block.codec,
             &stored,
             block.raw_size,
             options,
             block.codec_prop,
         )?;
+        let after_bcj2 = filter::undo_bcj2_streams(&streams, block.raw_size)?;
+        if block.filter_delta {
+            filter::delta_decode(&after_bcj2, usize::from(block.delta_distance))?
+        } else {
+            after_bcj2
+        }
+    } else {
+        let filtered = if block.filter_bcj2 {
+            match block.filtered_size {
+                Some(filtered_size) => codec::decode(
+                    block.codec,
+                    &stored,
+                    filtered_size,
+                    options,
+                    block.codec_prop,
+                )?,
+                None => codec::decode_bcj2_payload_legacy(
+                    block.codec,
+                    &stored,
+                    block.raw_size,
+                    options,
+                    block.codec_prop,
+                )?,
+            }
+        } else {
+            codec::decode(
+                block.codec,
+                &stored,
+                block.raw_size,
+                options,
+                block.codec_prop,
+            )?
+        };
         let flags = filter::FilterFlags {
             bcj2: block.filter_bcj2,
+            bcj2_split: false,
+            bcj_arch: block.filter_bcj_arch,
             delta: block.filter_delta,
         };
         filter::undo_filters(filtered, block.raw_size, flags, block.delta_distance)?
@@ -993,6 +1067,101 @@ mod tests {
     }
 
     #[test]
+    fn merged_bcj2_decode_supports_v2_filtered_size_and_legacy_payload() {
+        let temp = tempdir().unwrap();
+        let input: Vec<u8> = (0..4096_u32)
+            .flat_map(|index| {
+                let mut bytes = Vec::with_capacity(6);
+                bytes.push(0x90);
+                bytes.push(0xE8);
+                bytes.extend_from_slice(&(index.wrapping_mul(19)).to_le_bytes());
+                bytes
+            })
+            .collect();
+        let payload = filter::encode_bcj2(&input).unwrap();
+        let options = VzOptions {
+            compression_level: 1,
+            dictionary_size_mib: 1,
+            memory_mib: 256,
+            ppmd_order: 6,
+            ..VzOptions::default()
+        }
+        .normalized();
+        let limit = Arc::new(AtomicUsize::new(usize::MAX));
+        let encoded =
+            codec::encode_with_limit(ArchiveCodec::Lzma, &payload, &options, 1, limit).unwrap();
+        let codec::EncodeOutcome::Finished {
+            bytes: stored,
+            codec_prop,
+        } = encoded
+        else {
+            panic!("merged BCJ2 test payload was unexpectedly cancelled");
+        };
+        let archive = temp.path().join("merged.vz");
+        let raw_crc32 = crc32fast::hash(&input);
+        let stored_crc32 = crc32fast::hash(&stored);
+        let raw_size = input.len() as u64;
+        let stored_size = stored.len() as u64;
+        let entries = vec![format::EntryRecord {
+            path: "program.exe".into(),
+            is_dir: false,
+            size: raw_size,
+            data_offset: 0,
+            modified_unix_secs: 0,
+        }];
+
+        for filtered_size in [Some(payload.len() as u64), None] {
+            let blocks = vec![BlockRecord {
+                logical_offset: 0,
+                raw_size,
+                filtered_size,
+                stored_offset: HEADER_LEN as u64,
+                stored_size,
+                raw_crc32,
+                stored_crc32,
+                codec: ArchiveCodec::Lzma,
+                stored: false,
+                filter_bcj2: true,
+                filter_bcj_arch: 0,
+                bcj2_split: false,
+                filter_delta: false,
+                delta_distance: 0,
+                codec_prop,
+            }];
+            let mut index_blocks = blocks.clone();
+            index_blocks[0].filtered_size = Some(payload.len() as u64);
+            let index = format::encode_index_unchecked(&options, &index_blocks, &entries).unwrap();
+            let index_offset = HEADER_LEN as u64 + stored_size;
+            let header = build_archive_header(&options, stored_size, index_offset, &index).unwrap();
+            let mut bytes = vec![0_u8; HEADER_LEN];
+            bytes[..HEADER_LEN].copy_from_slice(&header);
+            bytes.extend_from_slice(&stored);
+            bytes.extend_from_slice(&index);
+            std::fs::write(&archive, &bytes).unwrap();
+
+            let mut file = File::open(&archive).unwrap();
+            let block = BlockRecord {
+                logical_offset: 0,
+                raw_size,
+                filtered_size,
+                stored_offset: HEADER_LEN as u64,
+                stored_size,
+                raw_crc32,
+                stored_crc32,
+                codec: ArchiveCodec::Lzma,
+                stored: false,
+                filter_bcj2: true,
+                filter_bcj_arch: 0,
+                bcj2_split: false,
+                filter_delta: false,
+                delta_distance: 0,
+                codec_prop,
+            };
+            assert_eq!(decode_block(&mut file, &block, &options).unwrap(), input);
+        }
+    }
+
+    #[test]
     fn vz_supports_blocks_disabled_and_custom_codec() {
         let temp = tempdir().unwrap();
         let payload = temp.path().join("payload.txt");
@@ -1103,21 +1272,21 @@ mod tests {
         let mut bytes = std::fs::read(&archive).unwrap();
         let file_len = bytes.len() as u64;
         let header = parse_archive_header(&bytes[..HEADER_LEN], file_len).unwrap();
-        let index_start = header.index_offset as usize;
-        let needle = b"safe.txt";
-        let position = bytes[index_start..]
-            .windows(needle.len())
-            .position(|window| window == needle)
-            .unwrap()
-            + index_start;
-        bytes[position..position + 5].copy_from_slice(b"../x!");
-
-        let payload_crc = crc32fast::hash(&bytes[index_start + 20..]);
-        bytes[index_start + 16..index_start + 20].copy_from_slice(&payload_crc.to_le_bytes());
-        let index_crc = crc32fast::hash(&bytes[index_start..]);
-        bytes[48..52].copy_from_slice(&index_crc.to_le_bytes());
-        let header_crc = crc32fast::hash(&bytes[..52]);
-        bytes[52..56].copy_from_slice(&header_crc.to_le_bytes());
+        let mut index =
+            decode_index(&bytes[header.index_offset as usize..], &header, file_len).unwrap();
+        index.entries[0].path = "../x!".into();
+        let index_bytes =
+            format::encode_index_unchecked(&index.options, &index.blocks, &index.entries).unwrap();
+        let new_header = build_archive_header(
+            &index.options,
+            header.data_length,
+            header.index_offset,
+            &index_bytes,
+        )
+        .unwrap();
+        bytes.truncate(header.index_offset as usize);
+        bytes[..HEADER_LEN].copy_from_slice(&new_header);
+        bytes.extend_from_slice(&index_bytes);
         std::fs::write(&archive, bytes).unwrap();
 
         let output = temp.path().join("unsafe-output");

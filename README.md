@@ -9,22 +9,24 @@ VoidZip 是一个使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构�
 | ZIP | 支持 | 支持 | 支持 | [`zip`](https://crates.io/crates/zip) |
 | 7Z | 支持 | 支持 | 支持 | [`sevenz-rust2`](https://crates.io/crates/sevenz-rust2) |
 | RAR | 支持 | 支持 | 暂不支持 | [`unrar`](https://crates.io/crates/unrar) |
-| VZ | 支持 | 支持 | 支持 | 自研 VZ v1 原生后端 |
+| VZ | 支持 | 支持 | 支持 | 自研 VZ v2 原生后端（兼容读取 v1） |
 
 RAR 只读是后端能力限制：`unrar` 不提供 RAR 创建接口。
 
-## VZ v1 独有格式
+## VZ v2 独有格式
 
-VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](docs/VZ_FORMAT.md)。
+VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](docs/VZ_FORMAT.md)。当前写入 VZ v2，读取器同时兼容旧版 VZ v1。
 
 - **块级多算法**：启用块后可按 `block_size_mib` 切块；开启逐块自动选码时默认使用 **TOP4** 预设（LZMA2、Brotli、LZMA、PPMd），也可选择 **TOP2**（LZMA2、Brotli）或 **全量 8 算法**。候选算法在线程/内存预算内并行试压，共享当前最优字节上限；流式编码器输出达到/超过上限时立即中止，多线程 LZMA2 同时收到取消标志。若所有结果都没有变小，则回退为未过滤的 Stored 块。
 - **3-bit 算法表**：每个块固定 3 bit 算法编码，按 LSB-first 紧密打包为 `ceil(block_count * 3 / 8)` 字节；Stored 使用独立块标志位，不占用算法槽。
+- **VZ v2 紧凑索引**：块记录与条目记录改为 varint 紧凑布局；块逻辑/存储偏移由累计值推导，v2 条目偏移由文件顺序推导，路径使用前一条目的前缀编码。索引原始载荷在更小时自动用 Zstandard 压缩（小索引优先高压缩等级），并记录编码类型与解压长度。v1 的固定 40 字节块记录和 32 字节条目头仍可读取。
 - **打包压缩算法**：默认 Zstd。关闭块、关闭逐块自动选码或写入 Stored 块的算法记录时使用该算法。
 - **自动选块大小**：新建 VZ 页的块大小行提供“自动”按钮（无障碍标签“自动选块大小”）。后台对 1/2/4/8/…/4096 MiB 候选执行并行固定 LZMA2 代理搜索（筛选等级上限 6，仍包含真实 3-bit 表、块记录与索引），并在初始最优值附近做带 0.1% 置信度阈值的整数 MiB 局部细化；最终创建时按当前预设完整压缩并产生最终归档体积。
 - **固实数据**：文件可先按扩展名排序（默认开启），再按 `solid_data_size_mib` 聚合固实组；启用块时在固实组内部按 `block_size_mib` 切块。
 - **资源控制**：支持压缩等级 0-9、字典大小、CPU 线程数与内存预算；块任务与块内算法候选共享同一并发上限，worker 数受线程与内存预算共同约束。
 - **算法专属参数**：LZMA/LZMA2 提供 `lc`/`lp`/`pb` 与 BT4/HC4 匹配器（Binary Tree 4-byte 默认开启）；Zstd 窗口对数、Brotli 窗口对数与 PPMd 阶数可调；DEFLATE 使用压缩等级，LZ4/Snappy 使用内置高速策略。
-- **高级过滤器**：BCJ2（检测到 PE/ELF/Mach-O 等可执行文件时默认尝试）、Delta（检测到音频/视频时默认尝试）与按扩展名排序均默认开启。组合顺序固定为 Delta → BCJ2，逆变换为 BCJ2 → Delta；只有过滤后压缩更小时才采用。
+- **高级过滤器**：x86 同时尝试合并 BCJ2 与四路分流 BCJ2（MAIN/CALL/JUMP/RC 分别压缩）；v2 合并路径记录 `filtered_size`，v1 合并载荷在有界上限内恢复；ARM、ARM64、ARM Thumb、PowerPC、SPARC、IA-64、RISC-V 按 ELF/PE/Mach-O 架构选择对应 BCJ；音视频自动尝试 Delta。组合顺序固定为 Delta → BCJ/BCJ2，逆变换反向；只有实际存储更小时才采用。
+- **规划优化**：按扩展名排序后，若块大小小于固实组上限且固实组确实需要分块，会在累计达到块大小 1/8 的扩展名边界优先封块，减少可执行文件、文本与媒体混入同一块；能放进单块的固实组保持单块。
 - **设置持久化**：设置页包含“右键菜单”与“VZ 格式”两个分区。VZ 配置保存为当前用户 JSON（Windows 为 `%LOCALAPPDATA%\VoidZip\settings.json`），并用于新建 VZ 与右键“压缩为最小”。
 - **安全读取**：校验文件头/索引/载荷 CRC 与每块存储和原始 CRC32；严格检查偏移、大小、3-bit 表长度、保留位、路径穿越、重复路径与平台大小写冲突；输出长度必须与声明一致。
 
@@ -188,7 +190,7 @@ src/
   shell_menu.rs          # Windows HKCU 右键菜单注册/移除
   main.rs                # CLI 入口、Rune 应用、文件对话框、后台任务和界面
   lib.rs                 # 可测试归档库与 CLI 入口
-docs/VZ_FORMAT.md        # VZ v1 二进制格式规范
+docs/VZ_FORMAT.md        # VZ v2 二进制格式规范（兼容读取 v1）
 windows/shell/           # 独立 Rust IExplorerCommand Shell 扩展
 scripts/                 # 右键菜单启用/移除脚本
 ```
@@ -198,7 +200,7 @@ scripts/                 # 右键菜单启用/移除脚本
 ## 已知限制
 
 - 暂未实现密码输入框，加密归档会由后端返回错误。
-- VZ v1 暂不包含加密、分卷、恢复记录或归档内可编辑；设计始终拒绝未知标志和无效保留位，便于未来扩展。
+- VZ v2 暂不包含加密、分卷、恢复记录或归档内可编辑；读取器兼容 v1/v2，写入器只写 v2，并继续拒绝未知版本、标志与无效保留位。
 - 暂未实现归档内编辑、单条选择解压和精确进度百分比。
 - 符号链接在创建与解压时会被明确拒绝，避免路径逃逸。
 - 解压在 Windows/macOS 会额外拒绝仅大小写不同的路径条目，避免覆盖。

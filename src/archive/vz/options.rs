@@ -167,7 +167,7 @@ impl VzSearchPreset {
         }
     }
 
-    /// VZ v1 header bits 6-7. Code 0 is `Full` so legacy archives keep their
+    /// VZ header bits 6-7. Code 0 is `Full` so legacy archives keep their
     /// original all-algorithms behavior.
     pub const fn header_code(self) -> u8 {
         match self {

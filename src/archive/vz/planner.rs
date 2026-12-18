@@ -15,6 +15,7 @@ pub struct DataPart {
     pub source: PathBuf,
     pub source_offset: u64,
     pub len: u64,
+    pub extension: String,
     pub hints: BlockHints,
 }
 
@@ -113,6 +114,7 @@ pub fn build_plan(inputs: &[InputEntry], options: &VzOptions) -> Result<VzPlan> 
                 source: file.source.clone(),
                 source_offset,
                 len: take,
+                extension: file.extension.clone(),
                 hints: file.hints,
             });
             current_group_size = current_group_size
@@ -136,10 +138,18 @@ pub fn build_plan(inputs: &[InputEntry], options: &VzOptions) -> Result<VzPlan> 
     } else {
         u64::MAX
     };
+    let align_extensions =
+        options.block_enabled && options.block_size_bytes() < options.solid_size_bytes();
     let mut blocks = Vec::new();
     let mut block_cursor = 0_u64;
     for group in groups {
-        append_group_blocks(group, block_limit, &mut blocks, &mut block_cursor)?;
+        append_group_blocks(
+            group,
+            block_limit,
+            align_extensions,
+            &mut blocks,
+            &mut block_cursor,
+        )?;
     }
     if block_cursor != logical_cursor {
         return Err(ArchiveError::Vz("VZ 规划块总大小不一致".into()));
@@ -155,14 +165,35 @@ pub fn build_plan(inputs: &[InputEntry], options: &VzOptions) -> Result<VzPlan> 
 fn append_group_blocks(
     group: Vec<DataPart>,
     block_limit: u64,
+    align_extensions: bool,
     blocks: &mut Vec<BlockSpec>,
     block_cursor: &mut u64,
 ) -> Result<()> {
     let mut current_parts = Vec::new();
     let mut current_size = 0_u64;
     let mut current_hints = BlockHints::default();
+    let mut current_extension: Option<String> = None;
+    let extension_floor = (block_limit / 8).max(1);
+    let group_size = group
+        .iter()
+        .try_fold(0_u64, |total, part| total.checked_add(part.len))
+        .ok_or_else(|| ArchiveError::Vz("VZ 固实组大小溢出".into()))?;
+    let align_extensions = align_extensions && group_size > block_limit;
 
     for part in group {
+        if align_extensions
+            && current_size >= extension_floor
+            && current_extension.as_deref() != Some(part.extension.as_str())
+        {
+            finish_block(
+                &mut current_parts,
+                &mut current_size,
+                &mut current_hints,
+                blocks,
+                block_cursor,
+            )?;
+        }
+        current_extension = Some(part.extension.clone());
         let mut source_offset = part.source_offset;
         let mut remaining = part.len;
         while remaining > 0 {
@@ -174,6 +205,7 @@ fn append_group_blocks(
                     blocks,
                     block_cursor,
                 )?;
+                current_extension = Some(part.extension.clone());
             }
             let room = block_limit.saturating_sub(current_size).max(1);
             let take = remaining.min(room);
@@ -181,6 +213,7 @@ fn append_group_blocks(
                 source: part.source.clone(),
                 source_offset,
                 len: take,
+                extension: part.extension.clone(),
                 hints: part.hints,
             });
             current_hints = current_hints.merge(part.hints);
@@ -199,6 +232,7 @@ fn append_group_blocks(
                     blocks,
                     block_cursor,
                 )?;
+                current_extension = Some(part.extension.clone());
             }
         }
     }
@@ -322,6 +356,63 @@ mod tests {
             name: name.to_owned(),
             is_dir,
         }
+    }
+
+    #[test]
+    fn extension_boundaries_seal_major_blocks_before_mixing() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("payload.bin");
+        let txt = temp.path().join("notes.txt");
+        std::fs::write(&bin, vec![3_u8; 700 * 1024]).unwrap();
+        std::fs::write(&txt, vec![4_u8; 500 * 1024]).unwrap();
+        let inputs = vec![
+            entry("notes.txt", txt, false),
+            entry("payload.bin", bin, false),
+        ];
+        let options = VzOptions {
+            block_enabled: true,
+            block_size_mib: 1,
+            solid_data_size_mib: 4,
+            extension_sort: true,
+            ..VzOptions::default()
+        };
+        let plan = build_plan(&inputs, &options).unwrap();
+        assert_eq!(plan.blocks.len(), 2);
+        assert!(
+            plan.blocks[0]
+                .parts
+                .iter()
+                .all(|part| part.extension == "bin")
+        );
+        assert!(
+            plan.blocks[1]
+                .parts
+                .iter()
+                .all(|part| part.extension == "txt")
+        );
+    }
+
+    #[test]
+    fn extension_boundaries_keep_a_group_that_fits_one_block_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("payload.bin");
+        let txt = temp.path().join("notes.txt");
+        std::fs::write(&bin, vec![3_u8; 300 * 1024]).unwrap();
+        std::fs::write(&txt, vec![4_u8; 200 * 1024]).unwrap();
+        let inputs = vec![
+            entry("notes.txt", txt, false),
+            entry("payload.bin", bin, false),
+        ];
+        let options = VzOptions {
+            block_enabled: true,
+            block_size_mib: 1,
+            solid_data_size_mib: 4,
+            extension_sort: true,
+            ..VzOptions::default()
+        };
+        let plan = build_plan(&inputs, &options).unwrap();
+        assert_eq!(plan.blocks.len(), 1);
+        assert_eq!(plan.blocks[0].raw_size, 500 * 1024);
     }
 
     #[test]

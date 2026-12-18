@@ -1722,7 +1722,7 @@ fn format_selector(state: &AppState, dark: bool) -> El {
     let detail = match state.create_format {
         ArchiveFormat::Zip => "Deflate · 兼容性优先",
         ArchiveFormat::SevenZ => "LZMA2 · 更高压缩率",
-        ArchiveFormat::Vz => "VZ v1 · 块级多算法与 3-bit 算法记录",
+        ArchiveFormat::Vz => "VZ v2 · 块级多算法与 3-bit 算法记录",
         ArchiveFormat::Rar => "RAR 仅支持读取",
     };
     col()
@@ -3104,7 +3104,7 @@ fn settings_view(state: &AppState, dark: bool) -> El {
     let tabs = settings_tab_bar(state, dark);
     let is_vz = state.settings_tab == SettingsTab::Vz;
     let subtitle = if is_vz {
-        "配置自研 VZ v1 的块策略、打包算法、资源预算与高级过滤器。"
+        "配置自研 VZ v2 的块策略、打包算法、资源预算与高级过滤器。"
     } else {
         "管理 Windows 右键菜单。配置只写入当前用户，不需要管理员权限。"
     };
@@ -3173,7 +3173,7 @@ fn settings_tab_bar(state: &AppState, dark: bool) -> El {
         ))
         .child(el().grow(1.0))
         .child(badge(
-            if is_vz { "VZ v1" } else { "HKCU" },
+            if is_vz { "VZ v2" } else { "HKCU" },
             p.text_soft,
             dark,
         ))
@@ -3471,7 +3471,7 @@ fn vz_settings_panel(state: &AppState, dark: bool) -> El {
         .gap(9.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(14.0)
-        .child(info_line("容器版本", "VZ v1".into(), dark, false))
+        .child(info_line("容器版本", "VZ v2".into(), dark, false))
         .child(info_line("算法记录", "3 bit / 块".into(), dark, true))
         .child(info_line(
             "打包算法",

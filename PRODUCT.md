@@ -22,7 +22,7 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 
 ## Positioning
 
-本地优先的多格式统一归档工具，并通过自研 VZ v1 形成差异化：TOP2/TOP4/全量预设在块内并行试压并在超标时立即取消、逐块 3-bit 算法记录、固实分组、可逆 BCJ2/Delta 预处理，以及可验证的自动块大小选择。
+本地优先的多格式统一归档工具，并通过自研 VZ v2 形成差异化：TOP2/TOP4/全量预设在块内并行试压并在超标时立即取消、逐块 3-bit 算法记录、固实分组、可逆 BCJ2/Delta 预处理，以及可验证的自动块大小选择。
 
 ## Operating Context
 
@@ -40,7 +40,7 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 - ZIP：浏览、解压、创建，使用 `zip`。
 - 7Z：浏览、解压、创建，使用 `sevenz-rust2`。
 - RAR：浏览、解压，使用 `unrar`；因后端限制不能创建。
-- VZ v1：浏览、解压、创建，自研容器，格式规范见 `docs/VZ_FORMAT.md`。
+- VZ v2：浏览、解压、创建，自研容器，格式规范见 `docs/VZ_FORMAT.md`；读取器兼容旧版 v1。
   - 支持启用块、块大小（MiB）、逐块自动选择最高压缩率、打包压缩算法（默认 Zstd）。
   - 自动选码提供 TOP2（LZMA2 + Brotli）、TOP4（默认，再加 LZMA + PPMd）和全量 8 算法三种预设；候选算法在块内多线程并行，共享当前最优字节上限，达到/超过上限即提前取消，多线程 LZMA2 使用同一取消标志。
   - 8 种块算法：Zstd、LZMA、LZMA2、DEFLATE、Brotli、LZ4、Snappy、PPMd；每块算法编码恰好 3 bit，LSB-first 打包；Stored 使用独立块标志位。
@@ -49,6 +49,8 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
   - 算法参数：LZMA/LZMA2 `lc`/`lp`/`pb` 与 BT4/HC4；Zstd 窗口对数、Brotli 窗口对数、PPMd 阶数；DEFLATE 使用压缩等级，LZ4/Snappy 使用高速内置策略。
   - 高级选项：BCJ2 自动尝试（可执行文件检测）、Delta 自动尝试（音视频检测）、按扩展名排序、Binary Tree 4-byte，默认开启。
   - 过滤链固定为 Delta → BCJ2，逆变换固定为 BCJ2 → Delta；只有过滤压缩后更小时才采用，否则回退为 Stored。
+  - v2 索引原始载荷在更小时可选 Zstandard 压缩；块记录与条目记录使用 varint 紧凑布局，v2 条目偏移顺序推导并使用路径前缀编码，保留 v1 固定记录读取兼容。
+  - x86 自动比较合并 BCJ2 与四路分流 BCJ2，v2 合并块携带 `filtered_size` 并兼容恢复 v1 合并载荷；ARM/ARM64/ARM Thumb/PowerPC/SPARC/IA-64/RISC-V 使用架构 BCJ；块规划在扩展名边界优先封块以减少内容混杂。
   - 读取校验文件头/索引/载荷/块 CRC32、3-bit 表填充位、连续偏移、大小上限、路径穿越与重复路径；输出长度精确校验。
   - 性能库策略：Zstd 使用经过广泛验证的原生 C 库，LZMA/LZMA2、Brotli、LZ4、Snappy、PPMd 与 zlib-rs DEFLATE 使用高性能 Rust 实现。
 - 原生文件选择器、拖放、后台压缩/解压。
@@ -78,7 +80,7 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 ## Evidence on Hand
 
 - README.md：能力矩阵、运行方式、验证命令、场景与结构。
-- docs/VZ_FORMAT.md：VZ v1 文件头、索引、3-bit 算法表、块记录、过滤器、压缩策略与安全规范。
+- docs/VZ_FORMAT.md：VZ v2 文件头、压缩/紧凑索引、3-bit 算法表、块记录、过滤器、压缩策略与安全规范。
 - src/archive/vz/：VZ 选项、格式、编解码、过滤器、规划与创建/解压实现及测试。
 - src/app_settings.rs：当前用户 VZ 配置持久化。
 - src/archive.rs、archive/zip.rs、archive/sevenz.rs、archive/rar.rs：格式识别、统一归档 API 与各后端能力事实。

@@ -1,8 +1,8 @@
-# VoidZip VZ v1 格式规范
+# VoidZip VZ v2 格式规范（兼容读取 v1）
 
-VZ 是 VoidZip 的自研本地归档格式。v1 的目标是：可完整往返、块级独立压缩、逐块 3-bit 算法记录、可选固实分组、可逆预处理过滤器，以及明确的损坏与路径安全边界。
+VZ 是 VoidZip 的自研本地归档格式。v2 在保持块级独立压缩、逐块 3-bit 算法记录、可选固实分组和可逆预处理过滤器的基础上，加入压缩索引、顺序推导偏移、路径前缀编码、BCJ2 四路分流压缩以及多架构 BCJ 过滤器。读取器同时接受 v1 与 v2；写入器只生成 v2。
 
-本文档描述当前实现。所有整数均为小端序（little-endian），CRC32 使用 IEEE 802.3 多项式（`crc32fast`）。
+本文档描述当前实现。所有定长整数均为小端序（little-endian），CRC32 使用 IEEE 802.3 多项式（`crc32fast`）。`uvarint` 为无符号 LEB128（最多 10 字节，拒绝溢出）；`svarint` 先做 ZigZag 编码再做 `uvarint`。
 
 ## 1. 总体布局
 
@@ -12,24 +12,24 @@ VZ 是 VoidZip 的自研本地归档格式。v1 的目标是：可完整往返�
 +------------------------------+ 64 = data_offset
 | 连续数据区（各块压缩后字节） |
 +------------------------------+ index_offset
-| 索引（索引头 + 载荷）        |
+| 索引（头 + 编码载荷）        |
 +------------------------------+ 文件末尾
 ```
 
-文件头中的 `data_offset` 固定为 64。数据区由块记录按顺序描述，不插入分隔符；块记录保存在尾部索引中。文件末尾必须与 `index_offset + index_length` 完全相等，不接受尾随垃圾数据。
+文件头 `data_offset` 固定为 64，`index_offset` 必须等于 `data_offset + data_length`，文件末尾必须等于 `index_offset + index_length`，不接受尾随垃圾数据。
 
 ## 2. 文件头（64 字节）
 
 | 偏移 | 长度 | 字段 | 说明 |
 | ---: | ---: | --- | --- |
 | 0 | 8 | `magic` | ASCII `VOIDZIP\0` |
-| 8 | 2 | `version` | `1` |
+| 8 | 2 | `version` | 写入 `2`；读取同时接受 `1` 与 `2` |
 | 10 | 2 | `header_len` | `64` |
 | 12 | 4 | `flags` | 见下表 |
 | 16 | 8 | `data_offset` | 固定为 `64` |
 | 24 | 8 | `data_length` | 数据区总字节数 |
 | 32 | 8 | `index_offset` | `data_offset + data_length` |
-| 40 | 8 | `index_length` | 索引总字节数，至少为 20 |
+| 40 | 8 | `index_length` | 索引总字节数；v2 至少 28，v1 至少 20 |
 | 48 | 4 | `index_crc32` | 整个索引字节的 CRC32 |
 | 52 | 4 | `header_crc32` | 文件头前 52 字节的 CRC32 |
 | 56 | 8 | `reserved` | 必须全为 0 |
@@ -38,239 +38,189 @@ VZ 是 VoidZip 的自研本地归档格式。v1 的目标是：可完整往返�
 
 | 位 | 含义 |
 | ---: | --- |
-| 0 | `block_enabled`：是否启用块切分 |
-| 1 | `auto_block_codec`：是否逐块自动选择预设中的最小结果 |
-| 2 | `extension_sort`：创建时是否按扩展名排序 |
-| 3 | `bcj2_auto`：可执行文件自动尝试 BCJ2 |
+| 0 | `block_enabled`：启用块切分 |
+| 1 | `auto_block_codec`：逐块自动选择预设中的最小结果 |
+| 2 | `extension_sort`：创建时按扩展名排序 |
+| 3 | `bcj_auto`：可执行文件自动尝试 BCJ/BCJ2 |
 | 4 | `delta_auto`：音视频自动尝试 Delta |
 | 5 | `bt4`：LZMA/LZMA2 使用 Binary Tree 4-byte 匹配器 |
-| 6-7 | `search_preset`：`0` = 全量 8 算法（旧归档兼容值），`1` = TOP2，`2` = TOP4（默认），`3` = 非法 |
-| 8-31 | 保留，写入 0，读取时未知位拒绝 |
+| 6-7 | `search_preset`：`0` = 全量 8 算法，`1` = TOP2，`2` = TOP4（默认），`3` = 非法 |
+| 8-31 | 保留，必须为 0，读取时拒绝未知位 |
 
-文件头 `flags` 必须与索引设置一致。`search_preset` 仅占用文件头 bits 6-7，不增加索引载荷长度；旧归档的保留位为 0，因此继续表示原来的全量 8 算法行为。
+文件头 `flags` 必须与索引载荷中的设置一致。
 
 ## 3. 索引
 
-### 3.1 索引头（20 字节）
+### 3.1 v2 索引头（28 字节）
 
 | 偏移 | 长度 | 字段 | 说明 |
 | ---: | ---: | --- | --- |
 | 0 | 8 | `magic` | ASCII `VZINDEX\0` |
-| 8 | 2 | `version` | `1` |
-| 10 | 2 | `header_len` | `20` |
-| 12 | 4 | `payload_len` | 载荷字节数 |
-| 16 | 4 | `payload_crc32` | 载荷字节的 CRC32 |
+| 8 | 2 | `version` | `2`，必须与文件头版本一致 |
+| 10 | 2 | `header_len` | `28` |
+| 12 | 4 | `payload_len` | 头部之后编码载荷字节数 |
+| 16 | 4 | `payload_crc32` | 编码载荷的 CRC32 |
+| 20 | 4 | `raw_payload_len` | 解码后原始索引载荷字节数 |
+| 24 | 1 | `encoding` | `0` = 原始载荷，`1` = Zstandard 压缩 |
+| 25 | 3 | `reserved` | 必须全为 0 |
 
-索引完整字节的 CRC32 保存于文件头 `index_crc32`。读取时先验证索引整体 CRC，再验证载荷 CRC。
+索引完整字节的 CRC32 保存在文件头 `index_crc32`。`payload_len`、`raw_payload_len` 与解码后的实际长度都必须精确一致，且均不得超过 512 MiB。若 Zstandard 解码后长度不符或超出限制，必须拒绝归档。写入器按索引大小和内存预算选择 Zstandard 压缩等级，并在压缩后更大时回退到 `encoding=0`；读取器不依赖编码等级。
 
-### 3.2 索引载荷：设置（42 字节）
+v1 索引头固定 20 字节：`magic(8)`、`version=1(2)`、`header_len=20(2)`、`payload_len(4)`、`payload_crc32(4)`，随后为未压缩载荷。读取 v1 时不使用 v2 的压缩与紧凑记录规则。
 
-| 载荷偏移 | 长度 | 字段 |
+### 3.2 v2 原始索引载荷
+
+解码后的 v2 载荷按顺序包含：
+
+1. 设置（见 3.3）
+2. `entry_count: uvarint`
+3. `block_count: uvarint`
+4. 3-bit 算法表：长度恒为 `ceil(block_count * 3 / 8)`，不单独存长度
+5. `block_count` 条 v2 紧凑块记录
+6. `entry_count` 条 v2 紧凑条目记录
+
+条目与块数量均不得超过 1,000,000。所有尾部多余字节必须拒绝。
+
+### 3.3 设置（v2）
+
+| 顺序 | 长度 | 字段 |
 | ---: | ---: | --- |
-| 0 | 1 | `archive_codec`（编码见 4.1） |
-| 1 | 1 | `compression_level`，0-9 |
-| 2 | 1 | `block_enabled`，0/1 |
-| 3 | 1 | `auto_block_codec`，0/1 |
-| 4 | 1 | `extension_sort`，0/1 |
-| 5 | 1 | `bcj2_auto`，0/1 |
-| 6 | 1 | `delta_auto`，0/1 |
-| 7 | 1 | `bt4`，0/1 |
-| 8 | 1 | `lzma_lc`，0-4 |
-| 9 | 1 | `lzma_lp`，0-4，且 `lc + lp <= 4` |
-| 10 | 1 | `lzma_pb`，0-4 |
-| 11 | 1 | `zstd_window_log`，10-27 |
-| 12 | 1 | `brotli_lgwin`，10-24 |
-| 13 | 1 | `ppmd_order`，2-16 |
-| 14 | 8 | `block_size_mib`，1-4096 |
-| 22 | 4 | `dictionary_size_mib`，1-1024 |
-| 26 | 8 | `solid_data_size_mib`，1-4096 |
-| 34 | 2 | `threads`，1-256 |
-| 36 | 4 | `memory_mib`，64-65536 |
-| 40 | 2 | `delta_distance`，1-256 |
+| 0 | 1 | `option_flags`：bit0-5 与文件头同义，bit6-7 必须为 0 |
+| 1 | 1 | `archive_codec`：打包/Stored 记录算法编码（3-bit 编码表值） |
+| 2 | 1 | `compression_level`，0-9 |
+| 3-5 | 3 | `lzma_lc`、`lzma_lp`、`lzma_pb`，各 0-4 且 `lc + lp <= 4` |
+| 6-8 | 3 | `zstd_window_log`（10-27）、`brotli_lgwin`（10-24）、`ppmd_order`（2-16） |
+| 9 | varint | `block_size_mib`，1-4096 |
+| 10 | varint | `dictionary_size_mib`，1-1024 |
+| 11 | varint | `solid_data_size_mib`，1-4096 |
+| 12 | varint | `threads`，1-256 |
+| 13 | varint | `memory_mib`，64-65536 |
+| 14 | varint | `delta_distance`，1-256 |
 
-### 3.3 数量与 3-bit 算法表
+`search_preset` 仍由文件头 bits 6-7 保存，不重复写入载荷。v1 设置使用固定 42 字节布局，读取器保留兼容解析。
 
-紧接设置之后：
+### 3.4 3-bit 算法表
 
-1. `entry_count: u32`
-2. `block_count: u32`
-3. `codec_table_len: u32`
-4. `codec_table[codec_table_len]`
-5. `block_count` 条固定 40 字节块记录
-6. `entry_count` 条变长条目记录
+`block_count` 个算法编码各占 3 bit，按最低位优先（LSB-first）紧密排列，总长度为 `ceil(block_count * 3 / 8)` 字节。跨字节时第一个字节保存低位，剩余高位写入下一个字节；未使用尾部填充位必须为 0。算法编码：`0` Zstd、`1` LZMA、`2` LZMA2、`3` DEFLATE、`4` Brotli、`5` LZ4、`6` Snappy、`7` PPMd。
 
-`codec_table_len` 必须严格等于：
+### 3.5 v2 块记录（紧凑）
 
-```text
-ceil(block_count * 3 / 8)
-```
-
-每个块占用 3 bit，按“最低位优先”（LSB-first）紧密排列。跨字节时，第一个字节保存低位，剩余高位写入下一个字节。未使用的尾部填充位必须为 0。
-
-### 3.4 块记录（固定 40 字节）
-
-| 偏移 | 长度 | 字段 | 说明 |
+| 顺序 | 长度 | 字段 | 说明 |
 | ---: | ---: | --- | --- |
-| 0 | 8 | `logical_offset` | 在未压缩逻辑数据流中的连续偏移 |
-| 8 | 8 | `raw_size` | 块原始字节数 |
-| 16 | 8 | `stored_size` | 数据区中实际存储字节数，必须不大于 `raw_size` |
-| 24 | 4 | `raw_crc32` | 原始块字节 CRC32 |
-| 28 | 4 | `stored_crc32` | 存储块字节 CRC32 |
-| 32 | 1 | `flow_flags` | 见下表 |
-| 33 | 1 | `codec_prop` | LZMA 属性字节；其他算法写 0 |
-| 34 | 2 | `delta_distance` | Delta 启用时为 1-256，否则写 0 |
-| 36 | 4 | `reserved` | 必须全为 0 |
+| 0 | varint | `raw_size` | 原始字节数，1..8 GiB |
+| 1 | varint | `stored_size` | 数据区实际字节数，1..`raw_size` |
+| 2 | 4 | `raw_crc32` | 原始块 CRC32 |
+| 3 | 4 | `stored_crc32` | 存储块载荷 CRC32 |
+| 4 | 1 | `flow_flags` | 见下表 |
+| 5 | 1 | `codec_prop` | LZMA 属性字节，其他算法写 0 |
+| 6 | varint | `filtered_size` | 仅 v2 合并 BCJ2（`bcj2=1 && bcj2_split=0`）存在，解码后过滤载荷字节数；见下方约束 |
+| 7 | varint | `delta_distance` | 仅 `flow_flags.delta=1` 时存在，1-256；否则省略并视为 0 |
 
 `flow_flags`：
 
 | 位 | 含义 |
 | ---: | --- |
-| 0 | `stored`：块内容原样存储，不经过编解码器 |
-| 1 | `bcj2`：应用了 BCJ2 预处理 |
-| 2 | `delta`：应用了 Delta 预处理 |
-| 3-7 | 保留，写入 0，读取时拒绝 |
+| 0 | `stored`：原始载荷直接存储 |
+| 1 | `bcj2`：x86 BCJ2 预处理 |
+| 2 | `delta`：Delta 预处理 |
+| 3-5 | `bcj_arch`：`0` 无、`1` ARM、`2` ARM64、`3` ARM Thumb、`4` PowerPC、`5` SPARC、`6` IA-64、`7` RISC-V |
+| 6 | 保留，必须为 0 |
+| 7 | `bcj2_split`：BCJ2 四路流分别使用块算法压缩；仅 `bcj2=1` 时允许 |
 
-约束：
+约束：`bcj2` 与 `bcj_arch` 互斥；`stored` 块不得启用任何过滤器；未启用 Delta 时 `delta_distance` 必须为 0；分流 BCJ2 不得携带 `filtered_size`。v2 合并 BCJ2 必带 `filtered_size`，其范围必须满足 `raw_size + 32 <= filtered_size <= min(raw_size * 2 + 4096, 12 GiB + 4096)`。块逻辑偏移与存储偏移不写入记录，读取时分别按累计 `raw_size` 与累计 `stored_size` 推导，并必须连续且与数据区长度一致。
 
-- 算法编码始终占用 3-bit 表中对应槽位。`stored` 是独立标志位，不占用算法编码，因此 8 种算法恰好填满 3 bit。
-- `stored` 块必须无过滤器、`stored_size == raw_size`，其 3-bit 槽位记录尝试或默认的打包算法，解压时忽略该槽位。
-- 压缩块的 `stored_size` 必须严格小于 `raw_size`；若压缩结果没有变小，创建器回退为未过滤的 Stored 块。
-- 块 `logical_offset` 必须从 0 连续递增，所有 `raw_size` 之和等于所有文件条目大小之和。
-- 块 `stored_size` 之和必须等于 `data_length`。
+v1 块记录固定 40 字节：`logical_offset:u64`、`raw_size:u64`、`stored_size:u64`、`raw_crc32:u32`、`stored_crc32:u32`、`flags:u8`、`codec_prop:u8`、`delta_distance:u16`、4 字节保留零。v1 仅允许 flags 位 0-2。
 
-### 3.5 条目记录
+### 3.6 v2 条目记录（顺序偏移与路径前缀编码）
 
-每条记录由 32 字节固定头和 UTF-8 路径组成：
+v2 条目采用顺序推导偏移。写入器把目录和零字节文件排在前面（按路径排序），再按 `data_offset` 升序、路径次序写入非空文件；读取器按载荷中的记录顺序从 0 开始累计非空文件大小来推导 `data_offset`。因此文件范围自动不重叠、无空洞，且所有非空文件大小之和必须精确等于全部块 `raw_size` 之和。
 
-| 偏移 | 长度 | 字段 | 说明 |
+| 顺序 | 长度 | 字段 | 说明 |
 | ---: | ---: | --- | --- |
-| 0 | 4 | `path_len` | 路径字节数，必须大于 0 |
-| 4 | 1 | `is_dir` | 0/1 |
-| 5 | 3 | `reserved` | 必须全为 0 |
-| 8 | 8 | `size` | 文件原始大小；目录必须为 0 |
-| 16 | 8 | `data_offset` | 文件在逻辑未压缩流中的起始偏移 |
-| 24 | 8 | `modified_unix_secs` | Unix 秒；未知为负数 |
-| 32 | `path_len` | `path` | 正斜杠分隔的 UTF-8 相对路径 |
+| 0 | varint | `prefix_len` | 与上一条目路径共享的字节前缀长度 |
+| 1 | varint | `suffix_len` | 本条路径后缀字节数 |
+| 2 | 1 | `flags` | bit0 = `is_dir`，其余位必须为 0 |
+| 3 | varint | `size` | 文件大小；目录必须为 0 |
+| 4 | svarint | `modified_unix_secs` | Unix 秒；未知时 -1 |
+| 5 | `suffix_len` | `suffix` | UTF-8 路径后缀字节 |
 
-路径不能以 `/` 开头或结尾，不能包含 `\`、NUL、空路径段、`.`、`..` 或 `:`。目录 `size` 必须为 0；非零文件区间必须在逻辑数据流内且互不重叠。当前创建器写出的路径无尾斜杠，解压时目录位置包含隐式父目录。Windows/macOS 解压前额外检查大小写折叠后的路径冲突，避免覆盖。
+解码时由上一条目的完整路径取前 `prefix_len` 字节，再拼接 `suffix` 得到当前路径；第一条目的上一条路径为空。必须验证 `prefix_len <= previous_path.len()`、拼接长度不溢出且不超过 512 MiB、结果为合法 UTF-8 相对路径。展示层可以按路径重新排序，不需要保留线缆顺序。
 
-## 4. 算法与压缩策略
+v1 条目记录为 `path_len:u32`、`is_dir:u8`、3 字节保留零、`size:u64`、`data_offset:u64`、`modified_unix_secs:i64`，随后为路径字节；v1 读取仍显式校验范围和不重叠。
 
-### 4.1 3-bit 算法编码
+解码后验证：路径为合法 UTF-8、拒绝绝对路径/反斜杠/空组件/`.`/`..`/冒号；路径唯一；目录大小为零；非空文件总大小等于块原始总大小。Windows 与 macOS 还需拒绝大小写折叠后冲突的路径。
 
-| 编码 | 算法 |
-| ---: | --- |
-| 0 | Zstd |
-| 1 | LZMA |
-| 2 | LZMA2 |
-| 3 | DEFLATE（原始 deflate，无 zlib 头） |
-| 4 | Brotli |
-| 5 | LZ4（原始 block） |
-| 6 | Snappy（raw block） |
-| 7 | PPMd（PPMd7 var.H） |
+## 4. 数据区与过滤器
 
-`archive_codec` 默认值为 0（Zstd）。关闭块、关闭逐块自动选码或写入 Stored 块时使用该算法记录。
+数据区按块顺序连续存放 `stored_size` 字节，无分隔符。块内正向过滤顺序固定为 **Delta → BCJ/BCJ2**，逆变换固定为 **BCJ/BCJ2 → Delta**。
 
-### 4.2 压缩库实现
+### 4.1 BCJ2 合并载荷（v1 或 `bcj2_split=0`）
 
-| 算法 | 依赖 | 实现语言 | 说明 |
-| --- | --- | --- | --- |
-| Zstd | `zstd 0.14.5`（启用 `zstdmt`） | 原生 C（zstd） | 高吞吐；Zstd 原生库成熟度与速度优先 |
-| LZMA / LZMA2 | `lzma-rust2 0.26.1` | Rust | 支持字典、lc/lp/pb、BT4/HC4、多线程 LZMA2 |
-| DEFLATE | `flate2 1.1.9` + `zlib-rs` | Rust | 安全、高性能 Rust 后端 |
-| Brotli | `brotli 9.1.5` | Rust | 质量与窗口可配置 |
-| LZ4 | `lz4_flex 0.14.2` | Rust | 默认启用 safe encode/decode |
-| Snappy | `snap 1.1.2` | Rust | 原生 raw Snappy |
-| PPMd | `ppmd-rust 1.6.0` | Rust | 禁止 `unsafe`，支持 PPMd7 阶数与内存参数 |
-| CRC32 | `crc32fast 1.5.0` | Rust | SIMD 加速 |
+x86 BCJ2 生成的四个原始分流按 MAIN、CALL、JUMP、RC 顺序拼接。载荷开头是 4 个 `u64` 小端未压缩分流长度（32 字节），随后是四路流原始字节；整个载荷再由块算法压缩。前三路 MAIN+CALL+JUMP 的总长度必须等于块 `raw_size`，RC 流是额外开销。
 
-### 4.3 排序、固实分组与块切分
+v2 合并 BCJ2 块的块记录显式保存 `filtered_size`，解压器必须精确输出该长度后再逆过滤。v1 没有该字段；为兼容旧归档，v1 解压器在有界安全上限内解完各算法自然结尾，读取载荷头的四个 `u64` 长度，校验前三路之和等于 `raw_size` 后裁剪解码器尾部填充，再执行 BCJ2 逆变换与 `raw_crc32` 校验。任何超出上限、截断或长度不一致都必须拒绝。
 
-1. 当 `extension_sort = 1` 时，文件按小写扩展名、再按完整归档路径稳定排序；目录条目仍保留各自路径元数据。
-2. 文件数据按该顺序拼成逻辑流，并按 `solid_data_size_mib` 上限聚合为固实组；超过上限的文件可跨多个固实组连续存放。
-3. 当 `block_enabled = 1` 时，每个固实组内部按 `block_size_mib` 切成块，块不跨固实组。
-4. 当 `block_enabled = 0` 时，每个固实组作为一个块，使用 `archive_codec` 压缩。
+### 4.2 BCJ2 分流载荷（v2，`bcj2_split=1`）
 
-### 4.4 逐块自动选码
+四路 BCJ2 原始流按 MAIN、CALL、JUMP、RC 顺序分别使用块算法压缩，然后由 8 个 `uvarint` 与压缩流拼接成块载荷：
 
-当 `block_enabled && auto_block_codec` 时，每个块按 `search_preset` 选择候选集合：
+1. 4 个未压缩流长度（`raw_len[0..4]`）
+2. 4 个压缩流长度（`packed_len[0..4]`）
+3. 4 个压缩流按顺序拼接
 
-| 预设 | 候选（按压缩率评估顺序） |
-| --- | --- |
-| TOP2 | LZMA2、Brotli |
-| TOP4（默认） | LZMA2、Brotli、LZMA、PPMd |
-| 全量 | LZMA2、Brotli、LZMA、PPMd、Zstd、DEFLATE、LZ4、Snappy |
+未压缩长度为 0 的流必须没有压缩字节。读取时先验证前三路未压缩长度之和等于 `raw_size`、四路原始长度在安全上限内；每个流必须解压到各自声明的精确长度，四个压缩流长度之和必须恰好消耗剩余载荷；随后由 BCJ2 还原原始字节并校验 `raw_size` 与 `raw_crc32`。`stored_crc32` 覆盖整个分流载荷。
 
-每个候选还会尝试可用过滤器组合：无过滤器、BCJ2、Delta，以及 Delta + BCJ2 组合。所有“过滤器 × 候选算法”任务进入同一并发队列，共享当前最优上限；只有严格更小的结果才能替换当前最优。
+自动选码同时把合并 BCJ2 与分流 BCJ2 作为候选，由实际存储字节数决定采用哪一种。
 
-**并发与提前终止：**
+### 4.3 单流架构 BCJ
 
-- 所有过滤器与算法组合在统一任务队列中执行；并发数受 `threads` 和 `memory_mib` 共同约束。
-- 共享上限初始为块的原始大小 `raw_size`。任何候选一旦输出达到或超过当前上限，就不可能胜出。
-- 流式编码器通过受限 writer 写向共享上限；为避免 Brotli/LZMA 的逐字节写出导致原子检查开销翻倍，快速路径每 16 KiB 输出检查一次上限，单次大块写出仍立即检查。达到或超过上限即返回取消错误并停止编码。
-- 多线程 LZMA2 编码器额外接收同一取消标志，使其活动工作单元一并中止。
-- LZ4/Snappy 原始块 API 不支持中途回调，在这类快速候选完成时立即按共享上限淘汰。
-- 某个候选完成后若取得更小尺寸，立即更新共享上限，其他已超标候选随即终止；队列中剩余任务也会在新上限下快速淘汰。
-- 若所有候选都不能严格小于原始大小，则写入未过滤的 Stored 块。
+ARM、ARM64、ARM Thumb、PowerPC、SPARC、IA-64 和 RISC-V 可执行文件使用对应单流 BCJ 过滤器，`bcj_arch` 记录类型。过滤后长度保持不变，再交给块算法压缩。可执行架构检测覆盖 ELF `e_machine`、PE COFF `Machine` 与 Mach-O/fat 头；无法识别的可执行文件回退为 x86 BCJ2 候选。`bcj_auto` 同时控制 BCJ2 与架构 BCJ 候选。
 
-LZMA/LZMA2 使用 `lzma-rust2` 的等级预设作为搜索预算，并覆盖字典、`lc`/`lp`/`pb` 与 BT4/HC4；不额外抬高 fast bytes，避免高等级 BT4 搜索拖慢并发试压。自动选码时 LZMA2 保持单流编码以避免多线程分块字典重置，固定算法模式仍可使用多线程 LZMA2。
+### 4.4 Delta
 
-### 4.5 自动选块大小
+距离 1-256，使用 `lzma-rust2` 的 Delta 规则对每个字节差分；长度不变。仅当 `delta_auto` 且块提示包含音频/视频时加入候选，可与 BCJ/BCJ2 组合。
 
-新建页的“自动”（无障碍标签“自动选块大小”）在后台执行并行 LZMA2 代理搜索与局部细化：
+### 4.5 自动检测
 
-1. 初始候选为不超过覆盖总输入所需 2 的幂的块大小：1、2、4、8、16、32、64、128、256、512、1024、2048、4096 MiB，并限制在 `solid_data_size_mib` 以内，避免生成彼此等效的候选。
-2. 所有初始候选使用固定 LZMA2（代理压缩等级上限 6）并行生成完整 VZ 代理归档；归档仍包含真实的 3-bit 算法表、块记录、条目记录与文件头开销。筛选并发受线程与内存预算约束。
-3. 按代理归档字节数排序得到初始最优块大小，并在其左右相邻初始候选之间再生成一组整数 MiB 局部细化候选（相邻中点及 ±1/2/4 MiB，去重并在固实组上限内），同样用并行 LZMA2 代理评估。
-4. 细化候选只有在代理归档比初始最优至少再节省 `max(4 KiB, 初始代理体积 / 1024)`（约 0.1%）时才替换初始最优，避免 LZMA2 代理的微小排序噪声导致最终 TOP4/全量预设下体积回退。
-5. 返回胜出块大小、代理体积、实际块数与 3-bit 算法表字节数；最终创建时再按用户当前 TOP2/TOP4/全量预设执行完整压缩并产生最终归档体积。
-算法表恒为 `ceil(block_count * 3 / 8)` 字节，代理归档比较同时覆盖压缩收益、算法记录与块/条目索引开销。
+- 可执行：扩展名 `exe/dll/sys/so/dylib/elf/com/scr/ocx`，或 PE `MZ`、ELF、Mach-O/fat 魔数。
+- 音视频：命中常见扩展名，或 `RIFF/WAVE`、`fLaC`、`OggS`、`ID3`、EBML、`ftyp`、MPEG 同步魔数。
+- 过滤器只产生候选，只有实际压缩后更小才采用。
 
-局部细化把粗粒度 2 的幂候选细化为更贴合文件边界与可执行过滤区域的整数 MiB 块大小；置信度阈值用于过滤代理噪声。选择 LZMA2 作为代理是因为它与最终高压缩预设的分块行为最接近，同时能把自动选块耗时降到远低于完整预设试压。
+## 5. 块规划与压缩选择
 
-### 4.6 线程与内存
+### 5.1 扩展名排序与固实分组
 
-- `threads` 是最大并发工作线程数，同时约束块 worker 与单块内的算法候选线程。
-- 多块任务与单块多候选任务统一分配预算；自动选码时单块内的候选并行执行，固定算法且单块时 Zstd/LZMA2 可使用内部多线程编码器。
-- `memory_mib` 限制并发 worker 数。每个 worker 的估算包含原始块、当前/最佳候选压缩缓冲、字典工作区与固定 32 MiB 余量，最小并发为 1。
-- 实际并行数、自动选码预设及其候选数量显示在 VZ 设置右侧概览中。
+- `extension_sort=1` 时，文件按扩展名和路径稳定排序后进入数据流；v2 条目按数据顺序写入并由顺序推导 `data_offset`，展示层按路径重新排序。
+- 文件按 `solid_data_size_mib` 聚合为固实组，并在块启用时按 `block_size_mib` 切分。
+- 当 `block_size_mib < solid_data_size_mib` 且固实组总大小确实超过块上限时，块规划在扩展名变化处优先封块，但仅当当前块已达到 `max(1, block_size / 8)` 字节时才封块；若整个固实组能放进一个块则保持单块。这样既避免大块内混入明显不同的文件类型，也不会为大量极小的不同扩展名制造过多块或丢失单块上下文。该策略不改变二进制格式。
 
-## 5. 预处理过滤器
+### 5.2 算法与过滤器搜索
 
-过滤器按固定正向顺序应用：**Delta → BCJ2**；逆变换严格反向：**BCJ2 → Delta**。
+- TOP2 = LZMA2 + Brotli；TOP4（默认）= LZMA2 + Brotli + LZMA + PPMd；全量 = 8 种算法。
+- 当前块的所有“候选算法 × 可用过滤器”任务在统一线程/内存预算内并行执行，共享当前最优字节上限；流式编码器达到/超过上限立即取消，多线程 LZMA2 还共享取消标志。
+- 无过滤器以外，x86 同时尝试合并 BCJ2 与分流 BCJ2；架构过滤器和 Delta 组合也参与同一体积比较。
+- LZMA/LZMA2 使用 `lzma-rust2` 的 BT4/HC4、字典、线程和 lc/lp/pb；Zstd 使用原生 C 库并支持窗口设置；DEFLATE 使用 `zlib-rs`；Brotli、LZ4、Snappy、PPMd 使用 Rust 实现。
 
-### 5.1 Delta
+### 5.3 自动选块大小
 
-- 距离为 1-256，按 `lzma-rust2` 的 Delta 规则对每个字节做差分。
-- 正向完成后输出长度与输入相同，逆变换可完全还原。
+自动搜索按 1、2、4、8、…、4096 MiB（受固实上限限制）并行生成真实 VZ v2 代理归档，再在相邻候选间做整数 MiB 细化；代理体积包含压缩数据、3-bit 算法表、紧凑块/条目记录、压缩后的索引与文件头。细化只有至少再节省 `max(4 KiB, 初始体积 / 1024)` 才替换初始结果，最终创建时按完整预设产生正式归档。
 
-### 5.2 BCJ2
+## 6. 读取安全
 
-- 仅针对 x86 分支转换，使用 `lzma-rust2::filter::bcj2`。
-- 编码器输入为一个块，输出 MAIN、CALL、JUMP、RC 四路原始流。
-- 过滤结果序列化为：4 个 `u64` 小端分流长度（共 32 字节），随后按 MAIN、CALL、JUMP、RC 顺序拼接各流。
-- 该整个过滤结果再交给块算法压缩；解压后按长度切出四路流，用 `Bcj2Reader` 还原并校验四路流全部消费。
-- 每个块独立从逻辑位置 0 开始编码，因此块边界不破坏可逆性。
+读取器在分配大内存、解压或写文件前验证：
 
-### 5.3 自动检测
+- 魔数、版本、头长度、保留字段、文件头 CRC、索引整体 CRC、v2 编码载荷 CRC 与 Zstandard 原始长度；
+- `data_offset=64`、`index_offset=data_offset+data_length`、文件长度精确匹配索引尾部；
+- `raw_payload_len` 与编码载荷长度解析后的索引长度均不超过 512 MiB；
+- 条目/块数量上限、varint 溢出、3-bit 填充位、块记录过滤组合和保留位；
+- 块原始大小上限 8 GiB，`stored_size <= raw_size`，Stored 块大小严格相等；v2 合并 BCJ2 的 `filtered_size` 必须存在且处于 `raw_size + 32` 到安全上限之间；
+- 块逻辑/存储偏移连续、数据区总长度；v2 条目偏移由文件大小推导且总大小精确等于块原始总量；
+- 每个块先校验存储 CRC32，再解压/逆过滤并校验原始 CRC32 与精确输出长度；合并 BCJ2 校验前三路长度与 `raw_size`，分流 BCJ2 校验每个子流长度及四路总消耗；
+- v2 路径前缀不得越过上一条路径，拼接后仍须是合法 UTF-8 安全路径；平台大小写冲突另行拒绝。
 
-- 可执行文件：扩展名（`exe/dll/sys/so/dylib/elf/com/scr/ocx`）或魔数（PE `MZ`、ELF、常见 Mach-O）。
-- 音频/视频：扩展名（`wav/mp3/flac/ogg/oga/opus/m4a/aac/wma/mp4/m4v/mkv/mov/avi/webm/mpg/mpeg/ts`）或魔数（RIFF/WAVE、fLaC、OggS、ID3、EBML、`ftyp`、MPEG 同步））。
-- `bcj2_auto` 与 `delta_auto` 默认均为开启；当块内任意组成文件命中提示时，将对应过滤器加入候选。只有过滤后压缩结果更小时才会被采用。
+## 7. 兼容与边界
 
-## 6. 安全与完整性
-
-读取器在分配大内存或写文件前执行：
-
-- 验证魔数、版本、文件头长度、保留字段、文件头 CRC、索引整体 CRC、索引载荷 CRC。
-- 验证 `data_offset = 64`、`index_offset = data_offset + data_length`、`index_offset + index_length == file_len`。
-- 限制索引不超过 512 MiB、条目与块各不超过 1,000,000、单块原始大小不超过 8 GiB。
-- 验证 `codec_table_len = ceil(block_count * 3 / 8)` 且尾部填充位为 0。
-- 验证块逻辑偏移和存储偏移连续、总数匹配、`stored_size <= raw_size`、Stored/过滤器组合合法。
-- 验证条目路径安全、大小与偏移范围、文件区间不重叠、文件总大小等于块原始总量。
-- 每个块读取后先校验存储 CRC32，解压/逆过滤后再校验原始 CRC32，并检查输出长度精确等于声明值。
-- 解压不信任归档中的绝对路径或 `..`；符号链接在创建与解压时均不支持。
-
-## 7. v1 边界
-
-当前 VZ v1 不包含加密、分卷、恢复记录或归档内可编辑。修改时间按 Unix 秒写入索引，解压在文件系统允许时尽力恢复。格式保留版本号与未知位拒绝策略，以便未来在保持 v1 读取兼容的前提下扩展。
+- v2 写入器生成的归档需要支持 v2 的读取器；当前读取器完整支持 v1（含旧版合并 BCJ2 载荷恢复）与 v2。
+- v1 和 v2 都不包含加密、分卷或恢复记录；VZ 归档内不可直接编辑。
+- 修改时间按 Unix 秒保存，解压时在文件系统允许时尽力恢复。
+- 未知版本、未知标志位和未定义过滤器组合一律拒绝，不做静默兼容。
