@@ -1,16 +1,16 @@
 //! VoidZip's archive engine.
 //!
-//! The UI only depends on this module's small format-neutral API. Keeping the
-//! backend dispatch here makes tests independent of Rune and keeps each format
-//! implementation isolated from window code.
+//! The UI only depends on this module's small format-neutral API. VZ creation,
+//! reading, extraction and verification are delegated to the official
+//! [`voidzip_vz`] crate shared with the CLI, while other formats remain in
+//! their own backend modules.
 
 mod parallel;
 mod rar;
 mod sevenz;
-mod vz;
 mod zip;
 
-pub use vz::{
+pub use voidzip_vz::{
     ArchiveCodec, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, DELTA_DISTANCE_PRESETS,
     DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS, THREAD_PRESETS,
     VzBlockSizeRecommendation, VzOptions, VzSearchPreset, ZSTD_WINDOW_LOG_PRESETS,
@@ -145,6 +145,18 @@ pub enum ArchiveError {
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
+impl From<voidzip_vz::VzError> for ArchiveError {
+    fn from(error: voidzip_vz::VzError) -> Self {
+        match error {
+            voidzip_vz::VzError::Io(error) => Self::Io(error),
+            voidzip_vz::VzError::UnsafePath(path) => Self::UnsafePath(path),
+            voidzip_vz::VzError::SymlinkUnsupported(path) => Self::SymlinkUnsupported(path),
+            voidzip_vz::VzError::InvalidInput(message) => Self::Message(message),
+            voidzip_vz::VzError::Format(message) => Self::Vz(message),
+        }
+    }
+}
+
 /// Detects the archive format from its signature first, then falls back to its
 /// extension for valid but empty archives.
 pub fn detect_format(path: impl AsRef<Path>) -> Result<ArchiveFormat> {
@@ -185,6 +197,30 @@ pub fn is_supported_archive(path: impl AsRef<Path>) -> bool {
     detect_format(path).is_ok()
 }
 
+fn open_vz_archive(path: &Path) -> Result<ArchiveSummary> {
+    let summary = voidzip_vz::read_archive(path)?;
+    Ok(ArchiveSummary {
+        format: ArchiveFormat::Vz,
+        file_name: summary.file_name,
+        archive_size: summary.archive_size,
+        entry_count: summary.entry_count,
+        file_count: summary.file_count,
+        total_size: summary.total_size,
+        compressed_size: Some(summary.compressed_data_size),
+        entries: summary
+            .entries
+            .into_iter()
+            .map(|entry| ArchiveEntry {
+                path: entry.path,
+                size: entry.size,
+                compressed_size: None,
+                is_dir: entry.is_dir,
+                encrypted: false,
+            })
+            .collect(),
+    })
+}
+
 pub fn open_archive(path: impl AsRef<Path>) -> Result<ArchiveSummary> {
     let path = path.as_ref();
     let format = detect_format(path)?;
@@ -192,10 +228,22 @@ pub fn open_archive(path: impl AsRef<Path>) -> Result<ArchiveSummary> {
         ArchiveFormat::Zip => zip::read_archive(path)?,
         ArchiveFormat::SevenZ => sevenz::read_archive(path)?,
         ArchiveFormat::Rar => rar::read_archive(path)?,
-        ArchiveFormat::Vz => vz::read_archive(path)?,
+        ArchiveFormat::Vz => open_vz_archive(path)?,
     };
     summary.archive_size = path.metadata()?.len();
     Ok(summary)
+}
+
+fn create_vz_details(
+    inputs: &[PathBuf],
+    destination: &Path,
+    options: &VzOptions,
+) -> Result<CreateDetails> {
+    let report = voidzip_vz::create_archive(inputs, destination, options)?;
+    Ok(CreateDetails {
+        entry_count: report.entry_count,
+        algorithm: report.algorithm,
+    })
 }
 
 pub fn create_archive(
@@ -219,7 +267,7 @@ pub fn create_archive_with_policy(
     let details = match format {
         ArchiveFormat::Zip => zip::create_archive(inputs, destination, policy)?,
         ArchiveFormat::SevenZ => sevenz::create_archive(inputs, destination, policy)?,
-        ArchiveFormat::Vz => vz::create_archive(inputs, destination, &VzOptions::default())?,
+        ArchiveFormat::Vz => create_vz_details(inputs, destination, &VzOptions::default())?,
         ArchiveFormat::Rar => {
             return Err(ArchiveError::Message(
                 "unrar 仅支持读取和解压，当前不能创建 RAR".into(),
@@ -241,12 +289,11 @@ pub fn create_vz_archive(
     if inputs.is_empty() {
         return Err(ArchiveError::Message("请至少选择一个文件或文件夹".into()));
     }
-    let destination = destination.as_ref();
-    let details = vz::create_archive(inputs, destination, options)?;
+    let report = voidzip_vz::create_archive(inputs, destination, options)?;
     Ok(CreateReport {
-        entry_count: details.entry_count,
-        algorithm: details.algorithm,
-        archive_size: destination.metadata()?.len(),
+        entry_count: report.entry_count,
+        algorithm: report.algorithm,
+        archive_size: report.archive_size,
     })
 }
 
@@ -257,7 +304,7 @@ pub fn recommend_vz_block_size(
     if inputs.is_empty() {
         return Err(ArchiveError::Message("请先添加要压缩的文件或文件夹".into()));
     }
-    vz::recommend_block_size(inputs, options)
+    voidzip_vz::recommend_block_size(inputs, options).map_err(Into::into)
 }
 
 /// Copy a completed file over `destination` using a same-directory temporary
@@ -301,7 +348,7 @@ pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) ->
         ArchiveFormat::Zip => zip::extract_archive(path, destination),
         ArchiveFormat::SevenZ => sevenz::extract_archive(path, destination),
         ArchiveFormat::Rar => rar::extract_archive(path, destination),
-        ArchiveFormat::Vz => vz::extract_archive(path, destination),
+        ArchiveFormat::Vz => voidzip_vz::extract_archive(path, destination).map_err(Into::into),
     }
 }
 
@@ -313,7 +360,7 @@ pub fn test_archive(path: impl AsRef<Path>) -> Result<()> {
         ArchiveFormat::Zip => zip::verify_archive(path),
         ArchiveFormat::SevenZ => sevenz::verify_archive(path),
         ArchiveFormat::Rar => rar::verify_archive(path),
-        ArchiveFormat::Vz => vz::verify_archive(path),
+        ArchiveFormat::Vz => voidzip_vz::verify_archive(path).map_err(Into::into),
     }
 }
 
@@ -725,6 +772,11 @@ mod tests {
                     .to_string_lossy()
                     .starts_with(".voidzip-output-"))
         );
+    }
+
+    #[test]
+    fn vz_library_version_matches_application() {
+        assert_eq!(voidzip_vz::CRATE_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

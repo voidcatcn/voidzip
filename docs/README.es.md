@@ -47,6 +47,10 @@ Se priorizan implementaciones Rust de alto rendimiento; para Zstd, por madurez y
 | PPMd | `ppmd-rust` (Rust, `#![forbid(unsafe_code)]`) |
 | CRC32 | `crc32fast` (Rust con aceleración SIMD) |
 
+## Biblioteca oficial de Rust
+
+La biblioteca oficial de Rust para VZ está en [`crates/voidzip-vz`](../crates/voidzip-vz/README.md), con paquete `voidzip-vz` y biblioteca `voidzip_vz`. La aplicación VoidZip, la CLI y el ejemplo de referencia dependen directamente de ella, manteniendo una única implementación y versión de VZ sincronizadas. Su API pública cubre creación, listado, extracción, verificación sin escritura, recomendación automática del tamaño de bloque y los módulos públicos `format` y `options`.
+
 ## Funciones generales
 
 - Selector de archivos nativo para abrir ZIP / 7Z / RAR / VZ y elegir archivos o carpetas.
@@ -177,13 +181,13 @@ src/
   archive/zip.rs         # backend ZIP
   archive/sevenz.rs      # backend 7Z
   archive/rar.rs         # backend RAR de solo lectura
-  archive/vz/            # VZ: opciones, formato, códecs, filtros, planificación y contenedor
   cli.rs                 # CLI y salida JSON
   app_settings.rs        # ajustes VZ e idioma por usuario
   i18n.rs                # enum de 10 idiomas, catálogos, marcadores y RTL
   shell_menu.rs          # registro/eliminación del menú contextual HKCU
   main.rs                # aplicación Rune, diálogos, tareas en segundo plano e interfaz
   lib.rs                 # biblioteca comprobable y punto de entrada CLI
+crates/voidzip-vz/      # biblioteca oficial de Rust para VZ (usada por la app, CLI y ejemplos)
 docs/VZ_FORMAT.md        # especificación binaria VZ v2 (lee v1)
 locales/                 # nueve catálogos traducidos (chino simplificado es la fuente)
 docs/README.*.md         # README en los otros nueve idiomas

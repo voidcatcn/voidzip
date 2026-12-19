@@ -47,6 +47,10 @@ VZ 是 VoidZip 的自研容器，完整二进制规范见 [`docs/VZ_FORMAT.md`](
 | PPMd | `ppmd-rust`（Rust，`#![forbid(unsafe_code)]`） |
 | CRC32 | `crc32fast`（Rust，SIMD 加速） |
 
+## 官方 Rust 库
+
+VZ 官方 Rust 库位于 [`crates/voidzip-vz`](crates/voidzip-vz/README.md)，包名为 `voidzip-vz`、库名为 `voidzip_vz`。VoidZip 应用、CLI 与基准示例直接依赖该库，VZ 实现与版本保持单一来源同步；公开 API 覆盖创建、读取、解压、无落盘校验、自动块大小推荐，以及 `format` / `options` 模块。
+
 ## 通用能力
 
 - 原生文件选择器：打开 ZIP / 7Z / RAR / VZ，选择文件或文件夹创建归档。
@@ -189,19 +193,20 @@ src/
   archive/zip.rs         # ZIP 后端（原子创建、并行择优、无落盘校验）
   archive/sevenz.rs      # 7Z 后端（原子创建、并行择优、无落盘校验）
   archive/rar.rs         # RAR 只读后端（列目录、解压、校验）
-  archive/vz/
-    mod.rs               # VZ 创建/读取/解压、并行压缩与自动块大小
-    options.rs           # 公开 VZ 配置、算法枚举与预设
-    format.rs            # 文件头、索引、3-bit 表、CRC 与安全校验
-    codec.rs             # 8 种块算法、受限 writer 与提前取消
-    filter.rs            # BCJ2、Delta 与文件类型检测
-    planner.rs           # 扩展名排序、固实分组与块规划
   cli.rs                 # 手写参数解析、JSON 输出、CLI 子命令与测试
   app_settings.rs        # 当前用户 VZ 与语言配置加载/原子保存
   i18n.rs                # 10 语言枚举、嵌入式目录、占位符格式化与 RTL 元数据
   shell_menu.rs          # Windows HKCU 右键菜单注册/移除
   main.rs                # CLI 入口、Rune 应用、文件对话框、后台任务和界面
   lib.rs                 # 可测试归档库与 CLI 入口
+crates/voidzip-vz/
+  Cargo.toml           # 官方 VZ crate 清单与依赖
+  src/lib.rs           # 创建/读取/解压/校验、选项、错误与公开 API
+  src/options.rs       # VZ 配置、算法枚举与搜索预设
+  src/format.rs        # 文件头、索引、3-bit 表、CRC 与校验
+  src/codec.rs         # 8 种块算法、受限 writer 与取消
+  src/filter.rs        # BCJ、BCJ2、Delta 与文件类型检测
+  src/planner.rs       # 扩展名排序、固实分组与块规划
 docs/VZ_FORMAT.md        # VZ v2 二进制格式规范（兼容读取 v1）
 locales/                 # 9 份人工撰写译文目录（简体中文为源文案）
 docs/README.*.md         # 另外 9 种语言的 README 译文
@@ -209,7 +214,7 @@ windows/shell/           # 独立 Rust IExplorerCommand Shell 扩展
 scripts/                 # 右键菜单启用/移除脚本
 ```
 
-设计原则：UI 只依赖 `voidzip::archive` 的格式中立接口；格式细节留在各自模块。VZ 的设置、规划、编解码、过滤与容器校验分模块维护。
+设计原则：UI 只依赖 `voidzip::archive` 的格式中立接口；VZ 实现位于 `voidzip-vz` crate，由应用、CLI 与示例共享，其他格式细节留在各自模块。
 
 ## 已知限制
 

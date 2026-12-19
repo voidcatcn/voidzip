@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::options::{ArchiveCodec, VzOptions, VzSearchPreset};
 
-use crate::archive::{ArchiveError, Result};
+use crate::{Result, VzError};
 
 pub const MAGIC: &[u8; 8] = b"VOIDZIP\0";
 /// Legacy archives written by VoidZip <= 0.2 remain readable.
@@ -51,8 +51,8 @@ const BLOCK_FLAGS_MASK_V1: u8 = BLOCK_FLAG_STORED | BLOCK_FLAG_BCJ2 | BLOCK_FLAG
 const BLOCK_FLAGS_MASK_V2: u8 =
     BLOCK_FLAGS_MASK_V1 | BLOCK_FLAG_BCJ_ARCH_MASK | BLOCK_FLAG_BCJ2_SPLIT;
 
-fn invalid(message: impl Into<String>) -> ArchiveError {
-    ArchiveError::Vz(message.into())
+fn invalid(message: impl Into<String>) -> VzError {
+    VzError::Format(message.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1265,12 +1265,12 @@ pub fn validate_archive_path(path: &str) -> Result<()> {
         || path.contains('\\')
         || path.contains('\0')
     {
-        return Err(ArchiveError::UnsafePath(path.to_owned()));
+        return Err(VzError::UnsafePath(path.to_owned()));
     }
     for component in path.split('/') {
         if component.is_empty() || component == "." || component == ".." || component.contains(':')
         {
-            return Err(ArchiveError::UnsafePath(path.to_owned()));
+            return Err(VzError::UnsafePath(path.to_owned()));
         }
     }
     Ok(())

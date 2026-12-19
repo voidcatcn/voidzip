@@ -4094,23 +4094,34 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "voidzip"
 version = "0.3.0"
 dependencies = [
+ "rune",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unrar",
+ "voidzip-vz",
+ "walkdir",
+ "winreg",
+ "zip",
+]
+
+[[package]]
+name = "voidzip-vz"
+version = "0.3.0"
+dependencies = [
  "brotli",
  "crc32fast",
  "flate2",
  "lz4_flex",
  "lzma-rust2 0.26.1",
  "ppmd-rust",
- "rune",
  "serde",
- "serde_json",
- "sevenz-rust2",
  "snap",
  "tempfile",
  "thiserror 2.0.21",
- "unrar",
  "walkdir",
- "winreg",
- "zip",
  "zstd",
 ]
 

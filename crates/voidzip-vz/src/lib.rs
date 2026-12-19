@@ -1,10 +1,35 @@
-//! Native VZ v1/v2 archive backend.
+//! Official Rust library for the VoidZip VZ archive format.
+//!
+//! The crate supports VZ v2 creation and reading, backwards-compatible VZ v1
+//! decoding, block-level codec selection, extension-aware solid planning,
+//! BCJ/BCJ2/Delta preprocessing filters, and automatic block-size
+//! recommendation.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::path::PathBuf;
+//! use voidzip_vz::{VzOptions, create_archive, extract_archive, read_archive, verify_archive};
+//!
+//! # fn main() -> voidzip_vz::Result<()> {
+//! let options = VzOptions::default();
+//! let report = create_archive(&[PathBuf::from("input")], "output.vz", &options)?;
+//! let summary = read_archive("output.vz")?;
+//! verify_archive("output.vz")?;
+//! extract_archive("output.vz", "restore")?;
+//! # let _ = (report, summary);
+//! # Ok(())
+//! # }
+//! ```
+#![forbid(unsafe_code)]
 
 mod codec;
 mod filter;
-mod format;
-mod options;
+mod input;
 mod planner;
+
+pub mod format;
+pub mod options;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -15,23 +40,80 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
 use format::{
-    BlockRecord, CODEC_BITS, HEADER_LEN, MAX_BLOCK_RAW_SIZE, MAX_INDEX_SIZE, VzArchiveHeader,
-    VzIndex, build_archive_header, decode_index, encode_index, parse_archive_header,
+    CODEC_BITS, HEADER_LEN, MAX_BLOCK_RAW_SIZE, MAX_INDEX_SIZE, build_archive_header, decode_index,
+    encode_index, parse_archive_header,
 };
-
+use input::{InputEntry, collect_inputs, persist_temp_file};
 use planner::{BlockSpec, VzPlan};
+use thiserror::Error;
 
-use crate::archive::{
-    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveSummary, CreateDetails, InputEntry, Result,
-    collect_inputs, persist_temp_file,
-};
-
+pub use format::{BlockRecord, EntryRecord, VzArchiveHeader, VzIndex};
 pub use options::{
     ArchiveCodec, BLOCK_SIZE_PRESETS, BROTLI_LGWIN_PRESETS, DELTA_DISTANCE_PRESETS,
     DICTIONARY_SIZE_PRESETS, MEMORY_PRESETS, SOLID_SIZE_PRESETS, THREAD_PRESETS, VzOptions,
     VzSearchPreset, ZSTD_WINDOW_LOG_PRESETS,
 };
 
+/// Current crate version, synchronized with the VoidZip application.
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Errors returned by the VZ library.
+#[derive(Debug, Error)]
+pub enum VzError {
+    /// The archive container or compressed data is invalid.
+    #[error("{0}")]
+    Format(String),
+    /// An archive entry path is unsafe or escapes the extraction root.
+    #[error("压缩包条目路径不安全：{0}")]
+    UnsafePath(String),
+    /// A symbolic link was encountered while collecting inputs.
+    #[error("符号链接暂不支持：{0}")]
+    SymlinkUnsupported(PathBuf),
+    /// The caller supplied invalid input or options.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// A filesystem operation failed.
+    #[error("文件操作失败：{0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Convenience result type for VZ operations.
+pub type Result<T> = std::result::Result<T, VzError>;
+
+/// One entry stored in a VZ archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VzEntry {
+    pub path: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified_unix_secs: i64,
+}
+
+/// Metadata and entries read from a VZ archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VzArchiveSummary {
+    pub version: u16,
+    pub block_count: usize,
+    pub file_name: String,
+    pub archive_size: u64,
+    pub entry_count: usize,
+    pub file_count: usize,
+    pub total_size: u64,
+    pub compressed_data_size: u64,
+    pub entries: Vec<VzEntry>,
+}
+
+/// Result of creating a VZ archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VzCreateReport {
+    pub entry_count: usize,
+    pub block_count: usize,
+    pub codec_table_bytes: usize,
+    pub algorithm: String,
+    pub archive_size: u64,
+}
+
+/// Result of automatic VZ block-size recommendation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VzBlockSizeRecommendation {
     pub block_size_mib: u64,
@@ -68,18 +150,35 @@ struct BlockChoice {
 }
 
 struct CreatedVz {
-    details: CreateDetails,
+    entry_count: usize,
+    algorithm: String,
     block_count: usize,
     codec_table_bytes: usize,
 }
 
-pub(super) fn create_archive(
+/// Create a VZ v2 archive from filesystem paths.
+///
+/// The output is written through a same-directory temporary file and atomically
+/// replaces `destination` only after all blocks, index and header are complete.
+pub fn create_archive(
     inputs: &[PathBuf],
-    destination: &Path,
+    destination: impl AsRef<Path>,
     options: &VzOptions,
-) -> Result<CreateDetails> {
+) -> Result<VzCreateReport> {
+    if inputs.is_empty() {
+        return Err(VzError::InvalidInput("请至少选择一个文件或文件夹".into()));
+    }
+    let destination = destination.as_ref();
     let entries = collect_inputs(inputs)?;
-    create_entry_archive(&entries, destination, options).map(|created| created.details)
+    let created = create_entry_archive(&entries, destination, options)?;
+    let archive_size = destination.metadata()?.len();
+    Ok(VzCreateReport {
+        entry_count: created.entry_count,
+        block_count: created.block_count,
+        codec_table_bytes: created.codec_table_bytes,
+        algorithm: created.algorithm,
+        archive_size,
+    })
 }
 
 fn create_entry_archive(
@@ -88,16 +187,16 @@ fn create_entry_archive(
     options: &VzOptions,
 ) -> Result<CreatedVz> {
     let options = options.normalized();
-    options.validate().map_err(ArchiveError::Vz)?;
+    options.validate().map_err(VzError::Format)?;
     let plan = planner::build_plan(entries, &options)?;
     validate_platform_path_collisions(&plan.entries)?;
     let planned_total = plan.blocks.iter().try_fold(0_u64, |total, block| {
         total
             .checked_add(block.raw_size)
-            .ok_or_else(|| ArchiveError::Vz("VZ 规划块总大小溢出".into()))
+            .ok_or_else(|| VzError::Format("VZ 规划块总大小溢出".into()))
     })?;
     if planned_total != plan.total_raw_size {
-        return Err(ArchiveError::Vz("VZ 规划块总大小不一致".into()));
+        return Err(VzError::Format("VZ 规划块总大小不一致".into()));
     }
     let parent = destination
         .parent()
@@ -111,7 +210,7 @@ fn create_entry_archive(
     let compressed = compress_blocks(&plan, &options, block_temp.path())?;
     let codec_table_bytes = CODEC_BITS
         .checked_mul(compressed.len())
-        .ok_or_else(|| ArchiveError::Vz("VZ 算法表位数溢出".into()))?
+        .ok_or_else(|| VzError::Format("VZ 算法表位数溢出".into()))?
         .div_ceil(8);
     let algorithm = describe_algorithm(&options, &compressed);
 
@@ -128,11 +227,11 @@ fn create_entry_archive(
             let mut source = File::open(&block.file_path)?;
             let copied = std::io::copy(&mut source, file)?;
             if copied != block.stored_size {
-                return Err(ArchiveError::Vz("VZ 临时块复制不完整".into()));
+                return Err(VzError::Format("VZ 临时块复制不完整".into()));
             }
             data_length = data_length
                 .checked_add(copied)
-                .ok_or_else(|| ArchiveError::Vz("VZ 数据区长度溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 数据区长度溢出".into()))?;
             records.push(BlockRecord {
                 logical_offset: block.logical_offset,
                 raw_size: block.raw_size,
@@ -154,10 +253,10 @@ fn create_entry_archive(
 
         let index_offset = (HEADER_LEN as u64)
             .checked_add(data_length)
-            .ok_or_else(|| ArchiveError::Vz("VZ 索引偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ 索引偏移溢出".into()))?;
         let index_bytes = encode_index(&options, &records, &plan.entries)?;
         if index_bytes.len() as u64 > MAX_INDEX_SIZE {
-            return Err(ArchiveError::Vz("VZ 索引超过格式大小上限".into()));
+            return Err(VzError::Format("VZ 索引超过格式大小上限".into()));
         }
         file.write_all(&index_bytes)?;
         let header = build_archive_header(&options, data_length, index_offset, &index_bytes)?;
@@ -167,10 +266,8 @@ fn create_entry_archive(
     persist_temp_file(temporary, destination)?;
 
     Ok(CreatedVz {
-        details: CreateDetails {
-            entry_count: entries.len(),
-            algorithm,
-        },
+        entry_count: entries.len(),
+        algorithm,
         block_count: compressed.len(),
         codec_table_bytes,
     })
@@ -250,7 +347,7 @@ fn compress_blocks(
                 if panicked {
                     let _ = sender.send((
                         usize::MAX,
-                        Err(ArchiveError::Vz("VZ 压缩工作线程异常终止".into())),
+                        Err(VzError::Format("VZ 压缩工作线程异常终止".into())),
                     ));
                 }
             });
@@ -263,13 +360,13 @@ fn compress_blocks(
     for (index, result) in receiver {
         let block = result?;
         if index >= collected.len() || block.index != index {
-            return Err(ArchiveError::Vz("VZ 压缩块索引无效".into()));
+            return Err(VzError::Format("VZ 压缩块索引无效".into()));
         }
         collected[index] = Some(block);
     }
     collected
         .into_iter()
-        .map(|block| block.ok_or_else(|| ArchiveError::Vz("VZ 压缩块缺失".into())))
+        .map(|block| block.ok_or_else(|| VzError::Format("VZ 压缩块缺失".into())))
         .collect()
 }
 
@@ -286,7 +383,7 @@ fn process_block(
         choose_block_compression(raw, spec.hints, options, candidate_threads, intra_workers)?;
     let stored_crc32 = crc32fast::hash(&choice.bytes);
     let stored_size = u64::try_from(choice.bytes.len())
-        .map_err(|_| ArchiveError::Vz("VZ 压缩块大小超出平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ 压缩块大小超出平台限制".into()))?;
     let file_path = block_temp_path.join(format!("block-{:010}.bin", spec.index));
     std::fs::write(&file_path, &choice.bytes)?;
     Ok(CompressedBlockFile {
@@ -322,7 +419,7 @@ fn choose_block_compression(
     let filters = filter::filter_candidates(options, hints);
     let raw_len = raw.len();
 
-    let mut last_error: Option<ArchiveError> = None;
+    let mut last_error: Option<VzError> = None;
     let mut filtered_inputs: Vec<(filter::FilterFlags, Option<filter::FilteredBlock>)> =
         Vec::with_capacity(filters.len());
     for filter_flags in filters {
@@ -424,7 +521,7 @@ struct CandidateTask<'a> {
 struct RoundOutcome {
     finished: bool,
     cancelled: bool,
-    error: Option<ArchiveError>,
+    error: Option<VzError>,
 }
 
 fn run_candidate_tasks(
@@ -510,7 +607,7 @@ fn run_candidate_tasks(
                     }
                 }
                 Err(_) => {
-                    combined.error = Some(ArchiveError::Vz("VZ 自动选码工作线程异常终止".into()));
+                    combined.error = Some(VzError::Format("VZ 自动选码工作线程异常终止".into()));
                 }
             }
         }
@@ -544,20 +641,21 @@ fn describe_algorithm(options: &VzOptions, blocks: &[CompressedBlockFile]) -> St
     }
 }
 
-pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
+/// Read archive metadata and list its entries without decompressing blocks.
+pub fn read_archive(path: impl AsRef<Path>) -> Result<VzArchiveSummary> {
+    let path = path.as_ref();
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let header = read_header(&mut file, file_len)?;
     let index = read_index(&mut file, &header, file_len)?;
-    let mut entries: Vec<ArchiveEntry> = index
+    let mut entries: Vec<VzEntry> = index
         .entries
         .iter()
-        .map(|entry| ArchiveEntry {
+        .map(|entry| VzEntry {
             path: entry.path.clone(),
             size: entry.size,
-            compressed_size: None,
             is_dir: entry.is_dir,
-            encrypted: false,
+            modified_unix_secs: entry.modified_unix_secs,
         })
         .collect();
     entries.sort_by(|left, right| left.path.cmp(&right.path));
@@ -567,19 +665,22 @@ pub(super) fn read_archive(path: &Path) -> Result<ArchiveSummary> {
         .filter(|entry| !entry.is_dir)
         .map(|entry| entry.size)
         .fold(0_u64, u64::saturating_add);
-    Ok(ArchiveSummary {
-        format: ArchiveFormat::Vz,
+    Ok(VzArchiveSummary {
+        version: header.version,
+        block_count: index.blocks.len(),
         file_name: display_file_name(path),
-        archive_size: 0,
+        archive_size: file_len,
         entry_count: entries.len(),
         file_count,
         total_size,
-        compressed_size: Some(header.data_length),
+        compressed_data_size: header.data_length,
         entries,
     })
 }
 
-pub(super) fn verify_archive(path: &Path) -> Result<()> {
+/// Decode every block and verify stored/raw CRC32 checksums without writing files.
+pub fn verify_archive(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
     let mut archive = File::open(path)?;
     let file_len = archive.metadata()?.len();
     let header = read_header(&mut archive, file_len)?;
@@ -591,7 +692,10 @@ pub(super) fn verify_archive(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
+/// Extract a VZ archive into `destination`.
+pub fn extract_archive(path: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    let destination = destination.as_ref();
     let mut archive = File::open(path)?;
     let file_len = archive.metadata()?.len();
     let header = read_header(&mut archive, file_len)?;
@@ -614,7 +718,7 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
             let end = entry
                 .data_offset
                 .checked_add(entry.size)
-                .ok_or_else(|| ArchiveError::Vz("VZ 条目数据范围溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 条目数据范围溢出".into()))?;
             file_ranges.push(FileRange {
                 entry_index,
                 start: entry.data_offset,
@@ -631,7 +735,7 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
         let block_start = block.logical_offset;
         let block_end = block_start
             .checked_add(block.raw_size)
-            .ok_or_else(|| ArchiveError::Vz("VZ 块结束偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ 块结束偏移溢出".into()))?;
         while range_cursor < file_ranges.len() && file_ranges[range_cursor].end <= block_start {
             range_cursor += 1;
         }
@@ -658,12 +762,12 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
                     slot.insert(file);
                 }
                 let raw_start = usize::try_from(start - block_start)
-                    .map_err(|_| ArchiveError::Vz("VZ 解压数据偏移溢出".into()))?;
+                    .map_err(|_| VzError::Format("VZ 解压数据偏移溢出".into()))?;
                 let raw_end = usize::try_from(end - block_start)
-                    .map_err(|_| ArchiveError::Vz("VZ 解压数据偏移溢出".into()))?;
+                    .map_err(|_| VzError::Format("VZ 解压数据偏移溢出".into()))?;
                 let file = opened_files
                     .get_mut(&range.entry_index)
-                    .ok_or_else(|| ArchiveError::Vz("VZ 输出文件状态丢失".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ 输出文件状态丢失".into()))?;
                 file.write_all(&raw[raw_start..raw_end])?;
             }
             range_index += 1;
@@ -675,7 +779,7 @@ pub(super) fn extract_archive(path: &Path, destination: &Path) -> Result<()> {
         let _ = entry_index;
     }
     if opened_files.len() != file_ranges.len() {
-        return Err(ArchiveError::Vz("VZ 条目数据未能完整解压".into()));
+        return Err(VzError::Format("VZ 条目数据未能完整解压".into()));
     }
     drop(opened_files);
     for entry in &index.entries {
@@ -694,7 +798,7 @@ fn validate_platform_path_collisions(entries: &[format::EntryRecord]) -> Result<
     for entry in entries {
         let key = entry.path.to_lowercase();
         if !seen.insert(key) {
-            return Err(ArchiveError::Vz(format!(
+            return Err(VzError::Format(format!(
                 "VZ 条目路径在当前文件系统上大小写冲突：{}",
                 entry.path
             )));
@@ -716,9 +820,9 @@ fn read_header(file: &mut File, file_len: u64) -> Result<VzArchiveHeader> {
 
 fn read_index(file: &mut File, header: &VzArchiveHeader, file_len: u64) -> Result<VzIndex> {
     let len = usize::try_from(header.index_length)
-        .map_err(|_| ArchiveError::Vz("VZ 索引超过平台可寻址大小".into()))?;
+        .map_err(|_| VzError::Format("VZ 索引超过平台可寻址大小".into()))?;
     if len > MAX_INDEX_SIZE as usize {
-        return Err(ArchiveError::Vz("VZ 索引超过大小上限".into()));
+        return Err(VzError::Format("VZ 索引超过大小上限".into()));
     }
     file.seek(SeekFrom::Start(header.index_offset))?;
     let mut bytes = vec![0_u8; len];
@@ -728,15 +832,15 @@ fn read_index(file: &mut File, header: &VzArchiveHeader, file_len: u64) -> Resul
 
 fn decode_block(archive: &mut File, block: &BlockRecord, options: &VzOptions) -> Result<Vec<u8>> {
     if block.stored_size > block.raw_size || block.raw_size > MAX_BLOCK_RAW_SIZE {
-        return Err(ArchiveError::Vz("VZ 块大小不满足安全上限".into()));
+        return Err(VzError::Format("VZ 块大小不满足安全上限".into()));
     }
     let stored_len = usize::try_from(block.stored_size)
-        .map_err(|_| ArchiveError::Vz("VZ 存储块超过平台可寻址大小".into()))?;
+        .map_err(|_| VzError::Format("VZ 存储块超过平台可寻址大小".into()))?;
     archive.seek(SeekFrom::Start(block.stored_offset))?;
     let mut stored = vec![0_u8; stored_len];
     archive.read_exact(&mut stored)?;
     if crc32fast::hash(&stored) != block.stored_crc32 {
-        return Err(ArchiveError::Vz("VZ 块存储数据 CRC32 校验失败".into()));
+        return Err(VzError::Format("VZ 块存储数据 CRC32 校验失败".into()));
     }
 
     let raw = if block.stored {
@@ -791,7 +895,7 @@ fn decode_block(archive: &mut File, block: &BlockRecord, options: &VzOptions) ->
         filter::undo_filters(filtered, block.raw_size, flags, block.delta_distance)?
     };
     if crc32fast::hash(&raw) != block.raw_crc32 {
-        return Err(ArchiveError::Vz("VZ 块原始数据 CRC32 校验失败".into()));
+        return Err(VzError::Format("VZ 块原始数据 CRC32 校验失败".into()));
     }
     Ok(raw)
 }
@@ -803,6 +907,9 @@ pub fn recommend_block_size(
     inputs: &[PathBuf],
     options: &VzOptions,
 ) -> Result<VzBlockSizeRecommendation> {
+    if inputs.is_empty() {
+        return Err(VzError::InvalidInput("请先添加要压缩的文件或文件夹".into()));
+    }
     let options = options.normalized();
     let entries = collect_inputs(inputs)?;
     let total_raw = planner::total_raw_size_from_inputs(&entries)?;
@@ -844,7 +951,7 @@ pub fn recommend_block_size(
     screened.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)));
     let initial_result = *screened
         .first()
-        .ok_or_else(|| ArchiveError::Vz("没有可用的 VZ 块大小筛选结果".into()))?;
+        .ok_or_else(|| VzError::Format("没有可用的 VZ 块大小筛选结果".into()))?;
     let initial_best = initial_result.0;
     // LZMA2 proxy differences below 0.1% are codec-mix noise: a refined split
     // can look slightly better under LZMA2 while the full TOP4 preset favors
@@ -978,9 +1085,8 @@ fn evaluate_block_size_candidates(
                 }))
                 .is_err();
                 if panicked {
-                    let _ = sender.send(Err(ArchiveError::Vz(
-                        "VZ 自动块大小筛选线程异常终止".into(),
-                    )));
+                    let _ =
+                        sender.send(Err(VzError::Format("VZ 自动块大小筛选线程异常终止".into())));
                 }
             });
         }
@@ -1014,7 +1120,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::archive::{create_archive, extract_archive, open_archive};
 
     fn write_fixture(root: &Path) {
         std::fs::create_dir_all(root.join("nested")).unwrap();
@@ -1036,10 +1141,21 @@ mod tests {
         let source = temp.path().join("source");
         write_fixture(&source);
         let archive = temp.path().join("result.vz");
-        create_archive(ArchiveFormat::Vz, std::slice::from_ref(&source), &archive).unwrap();
+        let report = create_archive(
+            std::slice::from_ref(&source),
+            &archive,
+            &VzOptions::default(),
+        )
+        .unwrap();
+        assert!(report.entry_count >= 4);
+        assert!(report.block_count >= 1);
+        assert!(report.archive_size > 0);
 
-        let summary = open_archive(&archive).unwrap();
-        assert_eq!(summary.format, ArchiveFormat::Vz);
+        let summary = read_archive(&archive).unwrap();
+        assert_eq!(summary.version, format::VERSION);
+        assert_eq!(summary.block_count, report.block_count);
+        assert_eq!(summary.archive_size, report.archive_size);
+        assert!(summary.compressed_data_size > 0);
         assert!(
             summary
                 .entries
@@ -1177,8 +1293,13 @@ mod tests {
             ..VzOptions::default()
         };
         create_archive_with_options(&[payload], &archive, &options).unwrap();
-        let summary = open_archive(&archive).unwrap();
-        assert_eq!(summary.format, ArchiveFormat::Vz);
+        let summary = read_archive(&archive).unwrap();
+        assert!(
+            summary
+                .entries
+                .iter()
+                .any(|entry| entry.path == "payload.txt")
+        );
         let output = temp.path().join("custom-output");
         extract_archive(&archive, &output).unwrap();
         assert_eq!(
@@ -1268,7 +1389,12 @@ mod tests {
         let source = temp.path().join("safe.txt");
         std::fs::write(&source, b"safe").unwrap();
         let archive = temp.path().join("tampered.vz");
-        create_archive(ArchiveFormat::Vz, std::slice::from_ref(&source), &archive).unwrap();
+        create_archive(
+            std::slice::from_ref(&source),
+            &archive,
+            &VzOptions::default(),
+        )
+        .unwrap();
         let mut bytes = std::fs::read(&archive).unwrap();
         let file_len = bytes.len() as u64;
         let header = parse_archive_header(&bytes[..HEADER_LEN], file_len).unwrap();
@@ -1291,7 +1417,7 @@ mod tests {
 
         let output = temp.path().join("unsafe-output");
         let error = extract_archive(&archive, &output).unwrap_err();
-        assert!(matches!(error, crate::archive::ArchiveError::UnsafePath(_)));
+        assert!(matches!(error, VzError::UnsafePath(_)));
         assert!(!temp.path().join("x!").exists());
     }
 
@@ -1388,6 +1514,18 @@ mod tests {
         assert_eq!(std::fs::read(output.join("random.bin")).unwrap(), data);
     }
     #[test]
+    fn empty_inputs_are_rejected_by_public_api() {
+        let temp = tempdir().unwrap();
+        let archive = temp.path().join("empty.vz");
+        let error = create_archive(&[], &archive, &VzOptions::default()).unwrap_err();
+        assert!(matches!(error, VzError::InvalidInput(_)));
+        assert!(!archive.exists());
+
+        let error = recommend_block_size(&[], &VzOptions::default()).unwrap_err();
+        assert!(matches!(error, VzError::InvalidInput(_)));
+    }
+
+    #[test]
     fn auto_block_size_recommendation_compares_candidates_and_table_bytes() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("data.txt");
@@ -1415,12 +1553,7 @@ mod tests {
         inputs: &[PathBuf],
         destination: &Path,
         options: &VzOptions,
-    ) -> Result<crate::archive::CreateReport> {
-        let details = create_entry_archive(&collect_inputs(inputs)?, destination, options)?;
-        Ok(crate::archive::CreateReport {
-            entry_count: details.details.entry_count,
-            algorithm: details.details.algorithm,
-            archive_size: destination.metadata()?.len(),
-        })
+    ) -> Result<VzCreateReport> {
+        create_archive(inputs, destination, options)
     }
 }

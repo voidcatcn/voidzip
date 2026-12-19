@@ -8,7 +8,8 @@ use std::time::UNIX_EPOCH;
 use super::filter::{BlockHints, detect_file_hints};
 use super::format::{EntryRecord, validate_archive_path};
 use super::options::{MIB, VzOptions};
-use crate::archive::{ArchiveError, InputEntry, Result};
+use crate::input::InputEntry;
+use crate::{Result, VzError};
 
 #[derive(Clone, Debug)]
 pub struct DataPart {
@@ -119,13 +120,13 @@ pub fn build_plan(inputs: &[InputEntry], options: &VzOptions) -> Result<VzPlan> 
             });
             current_group_size = current_group_size
                 .checked_add(take)
-                .ok_or_else(|| ArchiveError::Vz("VZ 固实组大小溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 固实组大小溢出".into()))?;
             logical_cursor = logical_cursor
                 .checked_add(take)
-                .ok_or_else(|| ArchiveError::Vz("VZ 原始数据总量溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 原始数据总量溢出".into()))?;
             source_offset = source_offset
                 .checked_add(take)
-                .ok_or_else(|| ArchiveError::Vz("VZ 源文件偏移溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 源文件偏移溢出".into()))?;
             remaining -= take;
         }
     }
@@ -152,7 +153,7 @@ pub fn build_plan(inputs: &[InputEntry], options: &VzOptions) -> Result<VzPlan> 
         )?;
     }
     if block_cursor != logical_cursor {
-        return Err(ArchiveError::Vz("VZ 规划块总大小不一致".into()));
+        return Err(VzError::Format("VZ 规划块总大小不一致".into()));
     }
 
     Ok(VzPlan {
@@ -177,7 +178,7 @@ fn append_group_blocks(
     let group_size = group
         .iter()
         .try_fold(0_u64, |total, part| total.checked_add(part.len))
-        .ok_or_else(|| ArchiveError::Vz("VZ 固实组大小溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ 固实组大小溢出".into()))?;
     let align_extensions = align_extensions && group_size > block_limit;
 
     for part in group {
@@ -219,10 +220,10 @@ fn append_group_blocks(
             current_hints = current_hints.merge(part.hints);
             current_size = current_size
                 .checked_add(take)
-                .ok_or_else(|| ArchiveError::Vz("VZ 块大小溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 块大小溢出".into()))?;
             source_offset = source_offset
                 .checked_add(take)
-                .ok_or_else(|| ArchiveError::Vz("VZ 块源偏移溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ 块源偏移溢出".into()))?;
             remaining -= take;
             if current_size == block_limit {
                 finish_block(
@@ -266,24 +267,24 @@ fn finish_block(
     });
     *block_cursor = block_cursor
         .checked_add(size_value)
-        .ok_or_else(|| ArchiveError::Vz("VZ 块逻辑偏移溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ 块逻辑偏移溢出".into()))?;
     *size = 0;
     Ok(())
 }
 
 pub fn read_block(spec: &BlockSpec) -> Result<Vec<u8>> {
     let size = usize::try_from(spec.raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ 块超过平台可寻址大小".into()))?;
+        .map_err(|_| VzError::Format("VZ 块超过平台可寻址大小".into()))?;
     let mut raw = vec![0_u8; size];
     let mut position = 0_usize;
     for part in &spec.parts {
         let part_len = usize::try_from(part.len)
-            .map_err(|_| ArchiveError::Vz("VZ 数据片段超过平台大小".into()))?;
+            .map_err(|_| VzError::Format("VZ 数据片段超过平台大小".into()))?;
         let end = position
             .checked_add(part_len)
-            .ok_or_else(|| ArchiveError::Vz("VZ 块偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ 块偏移溢出".into()))?;
         if end > raw.len() {
-            return Err(ArchiveError::Vz("VZ 块数据片段越界".into()));
+            return Err(VzError::Format("VZ 块数据片段越界".into()));
         }
         let mut file = File::open(&part.source)?;
         if part.source_offset != 0 {
@@ -293,7 +294,7 @@ pub fn read_block(spec: &BlockSpec) -> Result<Vec<u8>> {
         position = end;
     }
     if position != raw.len() {
-        return Err(ArchiveError::Vz("VZ 块数据不足".into()));
+        return Err(VzError::Format("VZ 块数据不足".into()));
     }
     Ok(raw)
 }
@@ -342,7 +343,7 @@ pub fn total_raw_size_from_inputs(inputs: &[InputEntry]) -> Result<u64> {
             let size = std::fs::metadata(&entry.source)?.len();
             total
                 .checked_add(size)
-                .ok_or_else(|| ArchiveError::Vz("VZ 输入文件总大小溢出".into()))
+                .ok_or_else(|| VzError::Format("VZ 输入文件总大小溢出".into()))
         })
 }
 

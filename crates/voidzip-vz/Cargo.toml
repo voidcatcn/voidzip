@@ -1,0 +1,26 @@
+[package]
+name = "voidzip-vz"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "Official Rust library for the VoidZip VZ archive format"
+repository = "https://github.com/voidcatcn/voidzip"
+readme = "README.md"
+
+[lib]
+name = "voidzip_vz"
+path = "src/lib.rs"
+
+[dependencies]
+brotli = "9.1.5"
+crc32fast = "1.5.0"
+flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
+lz4_flex = "0.14.2"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder", "optimization"] }
+ppmd-rust = "1.6.0"
+serde = { version = "1.0.228", features = ["derive"] }
+snap = "1.1.2"
+tempfile = "3.23"
+thiserror = "2.0"
+walkdir = "2.5"
+zstd = { version = "0.14.5", features = ["zstdmt"] }

@@ -30,7 +30,7 @@ use super::format::{
     read_uvarint_from_slice, write_uvarint,
 };
 use super::options::{ArchiveCodec, VzOptions};
-use crate::archive::{ArchiveError, Result};
+use crate::{Result, VzError};
 
 /// Result of one bounded codec candidate.
 pub(super) enum EncodeOutcome {
@@ -82,7 +82,7 @@ pub(super) fn encode_with_limit(
             }
         }
         Err(_) if cancelled.load(Ordering::Acquire) => Ok(EncodeOutcome::Cancelled),
-        Err(error) => Err(ArchiveError::Vz(format!(
+        Err(error) => Err(VzError::Format(format!(
             "VZ {} 压缩失败：{error}",
             codec.label()
         ))),
@@ -97,13 +97,13 @@ pub fn decode(
     codec_prop: u8,
 ) -> Result<Vec<u8>> {
     if raw_size == 0 || raw_size > MAX_BLOCK_FILTERED_SIZE {
-        return Err(ArchiveError::Vz("VZ 块解压目标大小无效".into()));
+        return Err(VzError::Format("VZ 块解压目标大小无效".into()));
     }
     let expected =
-        usize::try_from(raw_size).map_err(|_| ArchiveError::Vz("VZ 块大小超过平台限制".into()))?;
+        usize::try_from(raw_size).map_err(|_| VzError::Format("VZ 块大小超过平台限制".into()))?;
     let output = match codec {
         ArchiveCodec::Zstd => zstd::bulk::decompress(stored, expected)
-            .map_err(|error| ArchiveError::Vz(format!("VZ Zstd 解压失败：{error}")))?,
+            .map_err(|error| VzError::Format(format!("VZ Zstd 解压失败：{error}")))?,
         ArchiveCodec::Lzma => decode_lzma(stored, raw_size, options, codec_prop)?,
         ArchiveCodec::Lzma2 => decode_lzma2(stored, raw_size, options)?,
         ArchiveCodec::Deflate => {
@@ -115,12 +115,12 @@ pub fn decode(
             read_limited(decoder, expected, "Brotli")?
         }
         ArchiveCodec::Lz4 => lz4_flex::block::decompress(stored, expected)
-            .map_err(|error| ArchiveError::Vz(format!("VZ LZ4 解压失败：{error}")))?,
+            .map_err(|error| VzError::Format(format!("VZ LZ4 解压失败：{error}")))?,
         ArchiveCodec::Snappy => decode_snappy(stored, expected)?,
         ArchiveCodec::Ppmd => decode_ppmd(stored, raw_size, options)?,
     };
     if output.len() != expected {
-        return Err(ArchiveError::Vz(format!(
+        return Err(VzError::Format(format!(
             "VZ {} 解压输出长度与块声明不一致",
             codec.label()
         )));
@@ -140,18 +140,16 @@ pub(super) fn decode_bcj2_payload_legacy(
     codec_prop: u8,
 ) -> Result<Vec<u8>> {
     if raw_size == 0 || raw_size > MAX_BLOCK_RAW_SIZE {
-        return Err(ArchiveError::Vz("VZ BCJ2 源块大小超出允许范围".into()));
+        return Err(VzError::Format("VZ BCJ2 源块大小超出允许范围".into()));
     }
     let limit_u64 = max_bcj2_filtered_size(raw_size)?;
     let limit = usize::try_from(limit_u64)
-        .map_err(|_| ArchiveError::Vz("VZ BCJ2 过滤后大小超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ BCJ2 过滤后大小超过平台限制".into()))?;
 
     let decoded = match codec {
         ArchiveCodec::Zstd => {
-            let decoder =
-                zstd::stream::read::Decoder::new(Cursor::new(stored)).map_err(|error| {
-                    ArchiveError::Vz(format!("VZ Zstd 流式解压初始化失败：{error}"))
-                })?;
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(stored))
+                .map_err(|error| VzError::Format(format!("VZ Zstd 流式解压初始化失败：{error}")))?;
             read_up_to_limit(decoder, limit, "Zstd", false)?
         }
         ArchiveCodec::Lzma => {
@@ -162,7 +160,7 @@ pub(super) fn decode_bcj2_payload_legacy(
                 options.dictionary_size_bytes(),
                 None,
             )
-            .map_err(|error| ArchiveError::Vz(format!("VZ LZMA 解压初始化失败：{error}")))?;
+            .map_err(|error| VzError::Format(format!("VZ LZMA 解压初始化失败：{error}")))?;
             reader.set_defer_errors(true);
             read_up_to_limit(reader, limit, "LZMA", true)?
         }
@@ -174,7 +172,7 @@ pub(super) fn decode_bcj2_payload_legacy(
             let reader =
                 Lzma2Reader::new_mem_limit(Cursor::new(stored), dict_size, mem_limit_kb, None)
                     .map_err(|error| {
-                        ArchiveError::Vz(format!("VZ LZMA2 解压初始化失败：{error}"))
+                        VzError::Format(format!("VZ LZMA2 解压初始化失败：{error}"))
                     })?;
             read_up_to_limit(reader, limit, "LZMA2", false)?
         }
@@ -189,26 +187,26 @@ pub(super) fn decode_bcj2_payload_legacy(
         ArchiveCodec::Lz4 => {
             let decoded_len = lz4_block_uncompressed_size(stored, limit)?;
             let output = lz4_flex::block::decompress(stored, decoded_len)
-                .map_err(|error| ArchiveError::Vz(format!("VZ LZ4 解压失败：{error}")))?;
+                .map_err(|error| VzError::Format(format!("VZ LZ4 解压失败：{error}")))?;
             if output.len() != decoded_len {
-                return Err(ArchiveError::Vz("VZ LZ4 解压输出长度异常".into()));
+                return Err(VzError::Format("VZ LZ4 解压输出长度异常".into()));
             }
             output
         }
         ArchiveCodec::Snappy => {
             let declared = snap::raw::decompress_len(stored)
-                .map_err(|error| ArchiveError::Vz(format!("VZ Snappy 解压失败：{error}")))?;
+                .map_err(|error| VzError::Format(format!("VZ Snappy 解压失败：{error}")))?;
             if declared > limit {
-                return Err(ArchiveError::Vz(
+                return Err(VzError::Format(
                     "VZ Snappy 解压输出超出 BCJ2 安全上限".into(),
                 ));
             }
             let mut output = vec![0_u8; declared];
             let written = snap::raw::Decoder::new()
                 .decompress(stored, &mut output)
-                .map_err(|error| ArchiveError::Vz(format!("VZ Snappy 解压失败：{error}")))?;
+                .map_err(|error| VzError::Format(format!("VZ Snappy 解压失败：{error}")))?;
             if written != declared {
-                return Err(ArchiveError::Vz("VZ Snappy 解压输出长度异常".into()));
+                return Err(VzError::Format("VZ Snappy 解压输出长度异常".into()));
             }
             output
         }
@@ -218,7 +216,7 @@ pub(super) fn decode_bcj2_payload_legacy(
                 u32::from(options.ppmd_order),
                 ppmd_memory_bytes(options),
             )
-            .map_err(|error| ArchiveError::Vz(format!("VZ PPMd 解压初始化失败：{error}")))?;
+            .map_err(|error| VzError::Format(format!("VZ PPMd 解压初始化失败：{error}")))?;
             read_up_to_limit(decoder, limit, "PPMd", true)?
         }
     };
@@ -240,9 +238,9 @@ fn read_up_to_limit<R: Read>(
                 let next_len = output
                     .len()
                     .checked_add(count)
-                    .ok_or_else(|| ArchiveError::Vz(format!("VZ {codec} 解压输出长度溢出")))?;
+                    .ok_or_else(|| VzError::Format(format!("VZ {codec} 解压输出长度溢出")))?;
                 if next_len > limit {
-                    return Err(ArchiveError::Vz(format!(
+                    return Err(VzError::Format(format!(
                         "VZ {codec} 解压输出超出 BCJ2 安全上限"
                     )));
                 }
@@ -251,7 +249,7 @@ fn read_up_to_limit<R: Read>(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) if allow_terminal_error && !output.is_empty() => break,
             Err(error) => {
-                return Err(ArchiveError::Vz(format!("VZ {codec} 解压失败：{error}")));
+                return Err(VzError::Format(format!("VZ {codec} 解压失败：{error}")));
             }
         }
     }
@@ -260,14 +258,14 @@ fn read_up_to_limit<R: Read>(
 
 fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
     if input.is_empty() {
-        return Err(ArchiveError::Vz("VZ LZ4 数据为空".into()));
+        return Err(VzError::Format("VZ LZ4 数据为空".into()));
     }
     let mut position = 0_usize;
     let mut output_size = 0_usize;
     loop {
         let token = *input
             .get(position)
-            .ok_or_else(|| ArchiveError::Vz("VZ LZ4 序列头不完整".into()))?;
+            .ok_or_else(|| VzError::Format("VZ LZ4 序列头不完整".into()))?;
         position += 1;
 
         let mut literal_len = usize::from(token >> 4);
@@ -275,11 +273,11 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
             loop {
                 let byte = *input
                     .get(position)
-                    .ok_or_else(|| ArchiveError::Vz("VZ LZ4 字面量长度不完整".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ LZ4 字面量长度不完整".into()))?;
                 position += 1;
                 literal_len = literal_len
                     .checked_add(usize::from(byte))
-                    .ok_or_else(|| ArchiveError::Vz("VZ LZ4 字面量长度溢出".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ LZ4 字面量长度溢出".into()))?;
                 if byte != 255 {
                     break;
                 }
@@ -287,15 +285,15 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
         }
         output_size = output_size
             .checked_add(literal_len)
-            .ok_or_else(|| ArchiveError::Vz("VZ LZ4 输出长度溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ LZ4 输出长度溢出".into()))?;
         if output_size > limit {
-            return Err(ArchiveError::Vz("VZ LZ4 输出超出 BCJ2 安全上限".into()));
+            return Err(VzError::Format("VZ LZ4 输出超出 BCJ2 安全上限".into()));
         }
         position = position
             .checked_add(literal_len)
-            .ok_or_else(|| ArchiveError::Vz("VZ LZ4 字面量偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ LZ4 字面量偏移溢出".into()))?;
         if position > input.len() {
-            return Err(ArchiveError::Vz("VZ LZ4 字面量被截断".into()));
+            return Err(VzError::Format("VZ LZ4 字面量被截断".into()));
         }
         if position == input.len() {
             return Ok(output_size);
@@ -303,11 +301,11 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
 
         let offset_bytes = input
             .get(position..position + 2)
-            .ok_or_else(|| ArchiveError::Vz("VZ LZ4 匹配偏移不完整".into()))?;
+            .ok_or_else(|| VzError::Format("VZ LZ4 匹配偏移不完整".into()))?;
         position += 2;
         let offset = u16::from_le_bytes([offset_bytes[0], offset_bytes[1]]) as usize;
         if offset == 0 || offset > output_size {
-            return Err(ArchiveError::Vz("VZ LZ4 匹配偏移无效".into()));
+            return Err(VzError::Format("VZ LZ4 匹配偏移无效".into()));
         }
 
         let mut match_len = usize::from(token & 0x0F) + 4;
@@ -315,11 +313,11 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
             loop {
                 let byte = *input
                     .get(position)
-                    .ok_or_else(|| ArchiveError::Vz("VZ LZ4 匹配长度不完整".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ LZ4 匹配长度不完整".into()))?;
                 position += 1;
                 match_len = match_len
                     .checked_add(usize::from(byte))
-                    .ok_or_else(|| ArchiveError::Vz("VZ LZ4 匹配长度溢出".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ LZ4 匹配长度溢出".into()))?;
                 if byte != 255 {
                     break;
                 }
@@ -327,9 +325,9 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
         }
         output_size = output_size
             .checked_add(match_len)
-            .ok_or_else(|| ArchiveError::Vz("VZ LZ4 输出长度溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ LZ4 输出长度溢出".into()))?;
         if output_size > limit {
-            return Err(ArchiveError::Vz("VZ LZ4 输出超出 BCJ2 安全上限".into()));
+            return Err(VzError::Format("VZ LZ4 输出超出 BCJ2 安全上限".into()));
         }
     }
 }
@@ -337,7 +335,7 @@ fn lz4_block_uncompressed_size(input: &[u8], limit: usize) -> Result<usize> {
 fn trim_legacy_bcj2_payload(mut data: Vec<u8>, raw_size: u64, limit: usize) -> Result<Vec<u8>> {
     let header_len = BCJ2_HEADER_LEN as usize;
     if data.len() < header_len {
-        return Err(ArchiveError::Vz("VZ v1 合并 BCJ2 载荷头不完整".into()));
+        return Err(VzError::Format("VZ v1 合并 BCJ2 载荷头不完整".into()));
     }
     let mut lengths = [0_u64; 4];
     for (index, length) in lengths.iter_mut().enumerate() {
@@ -347,26 +345,26 @@ fn trim_legacy_bcj2_payload(mut data: Vec<u8>, raw_size: u64, limit: usize) -> R
     let raw_streams = lengths[..3]
         .iter()
         .try_fold(0_u64, |total, length| total.checked_add(*length))
-        .ok_or_else(|| ArchiveError::Vz("VZ v1 BCJ2 原始分流长度溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ v1 BCJ2 原始分流长度溢出".into()))?;
     if raw_streams != raw_size {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ v1 BCJ2 前三路原始分流长度与块大小不一致".into(),
         ));
     }
     let body_len = lengths
         .iter()
         .try_fold(0_u64, |total, length| total.checked_add(*length))
-        .ok_or_else(|| ArchiveError::Vz("VZ v1 BCJ2 四路分流长度溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ v1 BCJ2 四路分流长度溢出".into()))?;
     let filtered_len = BCJ2_HEADER_LEN
         .checked_add(body_len)
-        .ok_or_else(|| ArchiveError::Vz("VZ v1 BCJ2 过滤后长度溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ v1 BCJ2 过滤后长度溢出".into()))?;
     let filtered_len = usize::try_from(filtered_len)
-        .map_err(|_| ArchiveError::Vz("VZ v1 BCJ2 过滤后长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ v1 BCJ2 过滤后长度超过平台限制".into()))?;
     if filtered_len > limit {
-        return Err(ArchiveError::Vz("VZ v1 BCJ2 过滤后大小超出安全上限".into()));
+        return Err(VzError::Format("VZ v1 BCJ2 过滤后大小超出安全上限".into()));
     }
     if data.len() < filtered_len {
-        return Err(ArchiveError::Vz("VZ v1 合并 BCJ2 载荷被截断".into()));
+        return Err(VzError::Format("VZ v1 合并 BCJ2 载荷被截断".into()));
     }
     data.truncate(filtered_len);
     Ok(data)
@@ -383,7 +381,7 @@ pub(super) fn encode_bcj2_split_with_limit(
     limit: Arc<AtomicUsize>,
 ) -> Result<EncodeOutcome> {
     if streams.len() != 4 {
-        return Err(ArchiveError::Vz("VZ BCJ2 分流数量必须为 4".into()));
+        return Err(VzError::Format("VZ BCJ2 分流数量必须为 4".into()));
     }
     let mut encoded = Vec::with_capacity(4);
     let mut encoded_total = 0_usize;
@@ -407,7 +405,7 @@ pub(super) fn encode_bcj2_split_with_limit(
                 codec_prop: prop,
             } => {
                 if have_prop && prop != codec_prop {
-                    return Err(ArchiveError::Vz("VZ BCJ2 分流编码属性不一致".into()));
+                    return Err(VzError::Format("VZ BCJ2 分流编码属性不一致".into()));
                 }
                 if !have_prop {
                     codec_prop = prop;
@@ -415,7 +413,7 @@ pub(super) fn encode_bcj2_split_with_limit(
                 }
                 encoded_total = encoded_total
                     .checked_add(bytes.len())
-                    .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 编码总长度溢出".into()))?;
+                    .ok_or_else(|| VzError::Format("VZ BCJ2 编码总长度溢出".into()))?;
                 encoded.push(bytes);
             }
             EncodeOutcome::Cancelled => return Ok(EncodeOutcome::Cancelled),
@@ -459,39 +457,37 @@ pub(super) fn decode_bcj2_split_streams(
         *length = read_uvarint_from_slice(stored, &mut position)?;
         raw_total = raw_total
             .checked_add(*length)
-            .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 原始分流总长度溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ BCJ2 原始分流总长度溢出".into()))?;
         if index < 3 {
             raw_streams = raw_streams
                 .checked_add(*length)
-                .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 前三路原始分流长度溢出".into()))?;
+                .ok_or_else(|| VzError::Format("VZ BCJ2 前三路原始分流长度溢出".into()))?;
         }
     }
     if raw_streams != raw_size {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ BCJ2 前三路原始分流长度与块大小不一致".into(),
         ));
     }
     let max_expanded = max_bcj2_filtered_size(raw_size)?;
     if raw_total > max_expanded {
-        return Err(ArchiveError::Vz(
-            "VZ BCJ2 原始分流总长度超出安全上限".into(),
-        ));
+        return Err(VzError::Format("VZ BCJ2 原始分流总长度超出安全上限".into()));
     }
     let mut packed_lengths = [0_usize; 4];
     let mut packed_total = 0_usize;
     for length in &mut packed_lengths {
         let value = usize::try_from(read_uvarint_from_slice(stored, &mut position)?)
-            .map_err(|_| ArchiveError::Vz("VZ BCJ2 压缩分流长度超出平台限制".into()))?;
+            .map_err(|_| VzError::Format("VZ BCJ2 压缩分流长度超出平台限制".into()))?;
         *length = value;
         packed_total = packed_total
             .checked_add(value)
-            .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 压缩分流总长度溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ BCJ2 压缩分流总长度溢出".into()))?;
     }
     let end = position
         .checked_add(packed_total)
-        .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 载荷偏移溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ BCJ2 载荷偏移溢出".into()))?;
     if end != stored.len() {
-        return Err(ArchiveError::Vz("VZ BCJ2 分流载荷长度不匹配".into()));
+        return Err(VzError::Format("VZ BCJ2 分流载荷长度不匹配".into()));
     }
 
     let mut streams = Vec::with_capacity(4);
@@ -499,13 +495,13 @@ pub(super) fn decode_bcj2_split_streams(
         let start = position;
         let end = position
             .checked_add(packed_length)
-            .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 分流偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ BCJ2 分流偏移溢出".into()))?;
         let slice = &stored[start..end];
         position = end;
         let raw_length = raw_lengths[index];
         if raw_length == 0 {
             if !slice.is_empty() {
-                return Err(ArchiveError::Vz("VZ BCJ2 空分流包含压缩数据".into()));
+                return Err(VzError::Format("VZ BCJ2 空分流包含压缩数据".into()));
             }
             streams.push(Vec::new());
         } else {
@@ -514,7 +510,7 @@ pub(super) fn decode_bcj2_split_streams(
     }
     streams
         .try_into()
-        .map_err(|_| ArchiveError::Vz("VZ BCJ2 分流解码数量异常".into()))
+        .map_err(|_| VzError::Format("VZ BCJ2 分流解码数量异常".into()))
 }
 
 const LIMIT_CHECK_BYTES: usize = 16 * 1024;
@@ -596,7 +592,7 @@ fn encode_lz4_limited(data: &[u8], limit: Arc<AtomicUsize>) -> Result<EncodeOutc
             }
         }
         Err(lz4_flex::block::CompressError::OutputTooSmall) => Ok(EncodeOutcome::Cancelled),
-        Err(error) => Err(ArchiveError::Vz(format!("VZ LZ4 压缩失败：{error}"))),
+        Err(error) => Err(VzError::Format(format!("VZ LZ4 压缩失败：{error}"))),
     }
 }
 
@@ -608,7 +604,7 @@ fn encode_snappy_limited(data: &[u8], limit: Arc<AtomicUsize>) -> Result<EncodeO
     let mut output = vec![0_u8; maximum];
     let written = snap::raw::Encoder::new()
         .compress(data, &mut output)
-        .map_err(|error| ArchiveError::Vz(format!("VZ Snappy 压缩失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ Snappy 压缩失败：{error}")))?;
     if written >= limit.load(Ordering::Acquire) {
         return Ok(EncodeOutcome::Cancelled);
     }
@@ -653,7 +649,7 @@ fn decode_lzma(
     codec_prop: u8,
 ) -> Result<Vec<u8>> {
     let expected = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ LZMA 输出长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ LZMA 输出长度超过平台限制".into()))?;
     let reader = LzmaReader::new_with_props(
         Cursor::new(stored),
         raw_size,
@@ -661,7 +657,7 @@ fn decode_lzma(
         options.dictionary_size_bytes(),
         None,
     )
-    .map_err(|error| ArchiveError::Vz(format!("VZ LZMA 解压初始化失败：{error}")))?;
+    .map_err(|error| VzError::Format(format!("VZ LZMA 解压初始化失败：{error}")))?;
     read_limited(reader, expected, "LZMA")
 }
 
@@ -694,13 +690,13 @@ fn encode_lzma2(
 
 fn decode_lzma2(stored: &[u8], raw_size: u64, options: &VzOptions) -> Result<Vec<u8>> {
     let expected = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ LZMA2 输出长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ LZMA2 输出长度超过平台限制".into()))?;
     let dict_size = options.dictionary_size_bytes();
     let required_kb = lzma2_get_memory_usage(dict_size);
     let configured_kb = options.memory_mib.saturating_mul(1024);
     let mem_limit_kb = configured_kb.max(required_kb);
     let reader = Lzma2Reader::new_mem_limit(Cursor::new(stored), dict_size, mem_limit_kb, None)
-        .map_err(|error| ArchiveError::Vz(format!("VZ LZMA2 解压初始化失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ LZMA2 解压初始化失败：{error}")))?;
     read_limited(reader, expected, "LZMA2")
 }
 
@@ -784,30 +780,30 @@ fn encode_ppmd(
 
 fn decode_ppmd(stored: &[u8], raw_size: u64, options: &VzOptions) -> Result<Vec<u8>> {
     let expected = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ PPMd 输出长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ PPMd 输出长度超过平台限制".into()))?;
     let decoder = Ppmd7Decoder::new(
         Cursor::new(stored),
         u32::from(options.ppmd_order),
         ppmd_memory_bytes(options),
     )
-    .map_err(|error| ArchiveError::Vz(format!("VZ PPMd 解压初始化失败：{error}")))?;
+    .map_err(|error| VzError::Format(format!("VZ PPMd 解压初始化失败：{error}")))?;
     read_limited(decoder, expected, "PPMd")
 }
 
 fn decode_snappy(stored: &[u8], expected: usize) -> Result<Vec<u8>> {
     let declared = snap::raw::decompress_len(stored)
-        .map_err(|error| ArchiveError::Vz(format!("VZ Snappy 解压失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ Snappy 解压失败：{error}")))?;
     if declared != expected {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ Snappy 声明输出长度与块大小不一致".into(),
         ));
     }
     let mut output = vec![0_u8; expected];
     let written = snap::raw::Decoder::new()
         .decompress(stored, &mut output)
-        .map_err(|error| ArchiveError::Vz(format!("VZ Snappy 解压失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ Snappy 解压失败：{error}")))?;
     if written != expected {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ Snappy 解压输出长度与块声明不一致".into(),
         ));
     }
@@ -821,7 +817,7 @@ fn ppmd_memory_bytes(options: &VzOptions) -> u32 {
 fn read_limited<R: Read>(mut reader: R, expected: usize, codec: &str) -> Result<Vec<u8>> {
     let mut output = vec![0_u8; expected];
     reader.read_exact(&mut output).map_err(|error| {
-        ArchiveError::Vz(format!("VZ {codec} 解压输出长度与块声明不一致：{error}"))
+        VzError::Format(format!("VZ {codec} 解压输出长度与块声明不一致：{error}"))
     })?;
     Ok(output)
 }
@@ -838,7 +834,7 @@ mod tests {
         let limit = Arc::new(AtomicUsize::new(usize::MAX));
         match encode_with_limit(codec, data, options, 1, limit)? {
             EncodeOutcome::Finished { bytes, codec_prop } => Ok((bytes, codec_prop)),
-            EncodeOutcome::Cancelled => Err(ArchiveError::Vz("unexpected cancellation".into())),
+            EncodeOutcome::Cancelled => Err(VzError::Format("unexpected cancellation".into())),
         }
     }
 

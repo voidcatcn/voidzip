@@ -82,7 +82,7 @@ VoidZip 是一个使用 Rust 与 Rune 构建的原生压缩软件。它让用户
 
 - README.md 与 `docs/README.*.md`：10 种语言的完整项目说明、能力矩阵、i18n、CLI、验证与结构。
 - docs/VZ_FORMAT.md：VZ v2 文件头、压缩/紧凑索引、3-bit 算法表、块记录、过滤器、压缩策略与安全规范。
-- src/archive/vz/：VZ 选项、格式、编解码、过滤器、规划与创建/解压实现及测试。
+- crates/voidzip-vz/：VZ 官方 Rust 库，包含选项、格式、编解码、过滤器、规划、创建/读取/解压实现及测试；VoidZip 应用与 CLI 直接依赖。
 - src/app_settings.rs：当前用户 VZ 与语言配置持久化。
 - src/i18n.rs、locales/：10 语言枚举、目录加载、占位符格式化、RTL 元数据与翻译数据。
 - src/archive.rs、archive/zip.rs、archive/sevenz.rs、archive/rar.rs：格式识别、统一归档 API 与各后端能力事实。

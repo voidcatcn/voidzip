@@ -1,3 +1,9 @@
+[workspace]
+members = ["crates/voidzip-vz"]
+default-members = [".", "crates/voidzip-vz"]
+exclude = ["windows/shell"]
+resolver = "3"
+
 [package]
 name = "voidzip"
 version = "0.3.0"
@@ -7,23 +13,16 @@ description = "A native archive manager built with Rust and Rune"
 build = "build.rs"
 
 [dependencies]
-brotli = "9.1.5"
-crc32fast = "1.5.0"
-flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
-lz4_flex = "0.14.2"
-lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder", "optimization"] }
-ppmd-rust = "1.6.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "ac6d27555f25efcffcc41497b37015dd3c9a1e0d", features = ["native-file-dialog"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sevenz-rust2 = "0.28.0"
-snap = "1.1.2"
 tempfile = "3.23"
 thiserror = "2.0"
 unrar = "0.5.8"
+voidzip-vz = { path = "crates/voidzip-vz" }
 walkdir = "2.5"
 zip = "9.9.0"
-zstd = { version = "0.14.5", features = ["zstdmt"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

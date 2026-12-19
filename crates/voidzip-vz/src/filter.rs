@@ -8,7 +8,7 @@ use lzma_rust2::filter::bcj::{BcjReader, BcjWriter};
 use lzma_rust2::filter::bcj2::{Bcj2Options, Bcj2Reader, Bcj2Writer};
 use lzma_rust2::filter::delta::{DeltaReader, DeltaWriter};
 
-use crate::archive::{ArchiveError, Result};
+use crate::{Result, VzError};
 
 pub const BCJ_ARCH_ARM: u8 = 1;
 pub const BCJ_ARCH_ARM64: u8 = 2;
@@ -355,13 +355,13 @@ pub fn undo_filters(
     delta_distance: u16,
 ) -> Result<Vec<u8>> {
     if flags.bcj2 && flags.bcj_arch != 0 {
-        return Err(ArchiveError::Vz("VZ 块不能同时启用 BCJ2 与架构 BCJ".into()));
+        return Err(VzError::Format("VZ 块不能同时启用 BCJ2 与架构 BCJ".into()));
     }
     if flags.bcj2_split {
-        return Err(ArchiveError::Vz("VZ 分流 BCJ2 必须使用流式逆变换".into()));
+        return Err(VzError::Format("VZ 分流 BCJ2 必须使用流式逆变换".into()));
     }
     let expected = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ 过滤后数据超过平台大小限制".into()))?;
+        .map_err(|_| VzError::Format("VZ 过滤后数据超过平台大小限制".into()))?;
     if flags.bcj2 {
         data = decode_bcj2(&data, raw_size)?;
     } else if flags.bcj_arch != 0 {
@@ -371,7 +371,7 @@ pub fn undo_filters(
         data = delta_decode(&data, usize::from(delta_distance))?;
     }
     if data.len() != expected {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ 过滤器逆变换后的长度与块声明不一致".into(),
         ));
     }
@@ -389,7 +389,7 @@ pub fn delta_decode(data: &[u8], distance: usize) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(data.len());
     reader.read_to_end(&mut output)?;
     if output.len() != data.len() {
-        return Err(ArchiveError::Vz("VZ Delta 解码长度异常".into()));
+        return Err(VzError::Format("VZ Delta 解码长度异常".into()));
     }
     Ok(output)
 }
@@ -399,16 +399,16 @@ pub fn encode_bcj2_streams(data: &[u8]) -> Result<[Vec<u8>; 4]> {
     let options = Bcj2Options {
         uncompressed_size: Some(
             u64::try_from(data.len())
-                .map_err(|_| ArchiveError::Vz("VZ BCJ2 输入长度超过平台限制".into()))?,
+                .map_err(|_| VzError::Format("VZ BCJ2 输入长度超过平台限制".into()))?,
         ),
         relative_limit: Bcj2Options::RELATIVE_LIMIT_DEFAULT,
     };
     let mut writer = Bcj2Writer::new(outputs, &options)
-        .map_err(|error| ArchiveError::Vz(format!("VZ BCJ2 初始化失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ BCJ2 初始化失败：{error}")))?;
     writer.write_all(data)?;
     let streams = writer
         .finish()
-        .map_err(|error| ArchiveError::Vz(format!("VZ BCJ2 压缩失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ BCJ2 压缩失败：{error}")))?;
     Ok(streams)
 }
 
@@ -417,7 +417,7 @@ pub fn encode_bcj2(data: &[u8]) -> Result<Vec<u8>> {
     let stream_total = streams
         .iter()
         .try_fold(0_usize, |total, stream| total.checked_add(stream.len()))
-        .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 流长度溢出".into()))?;
+        .ok_or_else(|| VzError::Format("VZ BCJ2 流长度溢出".into()))?;
     let mut output = Vec::with_capacity(32 + stream_total);
     for stream in &streams {
         output.extend_from_slice(&(stream.len() as u64).to_le_bytes());
@@ -430,7 +430,7 @@ pub fn encode_bcj2(data: &[u8]) -> Result<Vec<u8>> {
 
 pub fn decode_bcj2(data: &[u8], raw_size: u64) -> Result<Vec<u8>> {
     if data.len() < 32 {
-        return Err(ArchiveError::Vz("VZ BCJ2 流头不完整".into()));
+        return Err(VzError::Format("VZ BCJ2 流头不完整".into()));
     }
     let mut lengths = [0_u64; 4];
     for (index, length) in lengths.iter_mut().enumerate() {
@@ -441,7 +441,7 @@ pub fn decode_bcj2(data: &[u8], raw_size: u64) -> Result<Vec<u8>> {
         .iter()
         .try_fold(0_u128, |sum, length| sum.checked_add(u128::from(*length)));
     if raw_streams != Some(u128::from(raw_size)) {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ BCJ2 前三路流长度与块原始大小不匹配".into(),
         ));
     }
@@ -449,18 +449,18 @@ pub fn decode_bcj2(data: &[u8], raw_size: u64) -> Result<Vec<u8>> {
         .iter()
         .try_fold(0_u128, |sum, length| sum.checked_add(u128::from(*length)));
     if total != Some(body.len() as u128) {
-        return Err(ArchiveError::Vz("VZ BCJ2 四路流长度总和不匹配".into()));
+        return Err(VzError::Format("VZ BCJ2 四路流长度总和不匹配".into()));
     }
     let mut offset = 0_usize;
     let mut readers = Vec::with_capacity(4);
     for length in lengths {
         let length = usize::try_from(length)
-            .map_err(|_| ArchiveError::Vz("VZ BCJ2 分流长度超出平台限制".into()))?;
+            .map_err(|_| VzError::Format("VZ BCJ2 分流长度超出平台限制".into()))?;
         let end = offset
             .checked_add(length)
-            .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 分流偏移溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ BCJ2 分流偏移溢出".into()))?;
         if end > body.len() {
-            return Err(ArchiveError::Vz("VZ BCJ2 分流越界".into()));
+            return Err(VzError::Format("VZ BCJ2 分流越界".into()));
         }
         readers.push(Cursor::new(&body[offset..end]));
         offset = end;
@@ -472,13 +472,13 @@ pub fn undo_bcj2_streams(streams: &[Vec<u8>; 4], raw_size: u64) -> Result<Vec<u8
     let mut raw_streams = 0_u64;
     for stream in &streams[..3] {
         let length = u64::try_from(stream.len())
-            .map_err(|_| ArchiveError::Vz("VZ BCJ2 分流长度超过平台限制".into()))?;
+            .map_err(|_| VzError::Format("VZ BCJ2 分流长度超过平台限制".into()))?;
         raw_streams = raw_streams
             .checked_add(length)
-            .ok_or_else(|| ArchiveError::Vz("VZ BCJ2 前三路分流长度溢出".into()))?;
+            .ok_or_else(|| VzError::Format("VZ BCJ2 前三路分流长度溢出".into()))?;
     }
     if raw_streams != raw_size {
-        return Err(ArchiveError::Vz(
+        return Err(VzError::Format(
             "VZ BCJ2 前三路分流长度与块原始大小不一致".into(),
         ));
     }
@@ -491,22 +491,22 @@ pub fn undo_bcj2_streams(streams: &[Vec<u8>; 4], raw_size: u64) -> Result<Vec<u8
 
 fn read_bcj2(readers: Vec<Cursor<&[u8]>>, raw_size: u64) -> Result<Vec<u8>> {
     let expected_len = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ BCJ2 输出长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ BCJ2 输出长度超过平台限制".into()))?;
     let mut reader = Bcj2Reader::try_new(readers, raw_size)
-        .map_err(|error| ArchiveError::Vz(format!("VZ BCJ2 解压初始化失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ BCJ2 解压初始化失败：{error}")))?;
     let mut output = Vec::with_capacity(expected_len);
     {
         let mut limited = (&mut reader).take(raw_size.saturating_add(1));
         limited
             .read_to_end(&mut output)
-            .map_err(|error| ArchiveError::Vz(format!("VZ BCJ2 解压失败：{error}")))?;
+            .map_err(|error| VzError::Format(format!("VZ BCJ2 解压失败：{error}")))?;
     }
     if output.len() != expected_len {
-        return Err(ArchiveError::Vz("VZ BCJ2 输出长度与块声明不一致".into()));
+        return Err(VzError::Format("VZ BCJ2 输出长度与块声明不一致".into()));
     }
     reader
         .finish()
-        .map_err(|error| ArchiveError::Vz(format!("VZ BCJ2 流校验失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ BCJ2 流校验失败：{error}")))?;
     Ok(output)
 }
 
@@ -520,16 +520,16 @@ pub fn encode_bcj_arch(data: &[u8], arch: u8) -> Result<Vec<u8>> {
         BCJ_ARCH_SPARC => BcjWriter::new_sparc(capacity, 0),
         BCJ_ARCH_IA64 => BcjWriter::new_ia64(capacity, 0),
         BCJ_ARCH_RISCV => BcjWriter::new_riscv(capacity, 0),
-        _ => return Err(ArchiveError::Vz("VZ 架构 BCJ 类型无效".into())),
+        _ => return Err(VzError::Format("VZ 架构 BCJ 类型无效".into())),
     };
     writer
         .write_all(data)
-        .map_err(|error| ArchiveError::Vz(format!("VZ 架构 BCJ 编码失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ 架构 BCJ 编码失败：{error}")))?;
     let output = writer
         .finish()
-        .map_err(|error| ArchiveError::Vz(format!("VZ 架构 BCJ 收尾失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ 架构 BCJ 收尾失败：{error}")))?;
     if output.len() != data.len() {
-        return Err(ArchiveError::Vz("VZ 架构 BCJ 输出长度异常".into()));
+        return Err(VzError::Format("VZ 架构 BCJ 输出长度异常".into()));
     }
     Ok(output)
 }
@@ -544,19 +544,17 @@ pub fn decode_bcj_arch(data: Vec<u8>, raw_size: u64, arch: u8) -> Result<Vec<u8>
         BCJ_ARCH_SPARC => BcjReader::new_sparc(cursor, 0),
         BCJ_ARCH_IA64 => BcjReader::new_ia64(cursor, 0),
         BCJ_ARCH_RISCV => BcjReader::new_riscv(cursor, 0),
-        _ => return Err(ArchiveError::Vz("VZ 架构 BCJ 类型无效".into())),
+        _ => return Err(VzError::Format("VZ 架构 BCJ 类型无效".into())),
     };
     let expected = usize::try_from(raw_size)
-        .map_err(|_| ArchiveError::Vz("VZ 架构 BCJ 输出长度超过平台限制".into()))?;
+        .map_err(|_| VzError::Format("VZ 架构 BCJ 输出长度超过平台限制".into()))?;
     let mut output = Vec::with_capacity(expected);
     let mut limited = reader.take(raw_size.saturating_add(1));
     limited
         .read_to_end(&mut output)
-        .map_err(|error| ArchiveError::Vz(format!("VZ 架构 BCJ 解码失败：{error}")))?;
+        .map_err(|error| VzError::Format(format!("VZ 架构 BCJ 解码失败：{error}")))?;
     if output.len() != expected {
-        return Err(ArchiveError::Vz(
-            "VZ 架构 BCJ 输出长度与块声明不一致".into(),
-        ));
+        return Err(VzError::Format("VZ 架构 BCJ 输出长度与块声明不一致".into()));
     }
     Ok(output)
 }

@@ -2,7 +2,7 @@
 
 VZ 是 VoidZip 的自研本地归档格式。v2 在保持块级独立压缩、逐块 3-bit 算法记录、可选固实分组和可逆预处理过滤器的基础上，加入压缩索引、顺序推导偏移、路径前缀编码、BCJ2 四路分流压缩以及多架构 BCJ 过滤器。读取器同时接受 v1 与 v2；写入器只生成 v2。
 
-本文档描述当前实现。所有定长整数均为小端序（little-endian），CRC32 使用 IEEE 802.3 多项式（`crc32fast`）。`uvarint` 为无符号 LEB128（最多 10 字节，拒绝溢出）；`svarint` 先做 ZigZag 编码再做 `uvarint`。
+本文档描述当前实现，官方参考实现为仓库内的 Rust crate [`crates/voidzip-vz`](../crates/voidzip-vz/README.md)（库名 `voidzip_vz`），VoidZip 应用与 CLI 直接依赖该实现。所有定长整数均为小端序（little-endian），CRC32 使用 IEEE 802.3 多项式（`crc32fast`）。`uvarint` 为无符号 LEB128（最多 10 字节，拒绝溢出）；`svarint` 先做 ZigZag 编码再做 `uvarint`。
 
 ## 1. 总体布局
 

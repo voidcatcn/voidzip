@@ -47,6 +47,10 @@ High-performance Rust implementations come first; for Zstd, where maturity and n
 | PPMd | `ppmd-rust` (Rust, `#![forbid(unsafe_code)]`) |
 | CRC32 | `crc32fast` (Rust with SIMD acceleration) |
 
+## Official Rust library
+
+The official VZ Rust library lives in [`crates/voidzip-vz`](../crates/voidzip-vz/README.md) as package `voidzip-vz` and library `voidzip_vz`. The VoidZip app, CLI, and benchmark example depend on it directly, keeping one synchronized VZ implementation and version across the repository. Its public API covers creation, listing, extraction, diskless verification, automatic block-size recommendation, plus public `format` and `options` modules.
+
 ## General features
 
 - Native file picker for opening ZIP / 7Z / RAR / VZ archives and selecting files or folders to create archives.
@@ -189,19 +193,20 @@ src/
   archive/zip.rs         # ZIP backend
   archive/sevenz.rs      # 7Z backend
   archive/rar.rs         # read-only RAR backend
-  archive/vz/
-    mod.rs               # VZ create/read/extract, parallel compression, auto block size
-    options.rs           # public VZ options, codec enum, presets
-    format.rs            # header, index, 3-bit table, CRC and safety validation
-    codec.rs             # eight block codecs, limited writer, early cancellation
-    filter.rs            # BCJ2, Delta, and file-type detection
-    planner.rs           # extension sorting, solid grouping, block planning
   cli.rs                 # hand-written CLI parser, JSON output, subcommands
   app_settings.rs        # per-user VZ and language settings, atomic persistence
   i18n.rs                # 10-language enum, embedded catalogs, placeholder formatting, RTL metadata
   shell_menu.rs          # Windows HKCU context-menu registration/removal
   main.rs                # Rune app, file dialogs, background tasks, UI
   lib.rs                 # testable archive library and CLI entry point
+crates/voidzip-vz/
+  Cargo.toml           # official VZ crate manifest and dependency set
+  src/lib.rs           # create/read/extract/verify, options, errors and public API
+  src/options.rs       # VZ configuration, codec enum and search presets
+  src/format.rs        # header, index, 3-bit table, CRC and validation
+  src/codec.rs         # eight block codecs, limited writer and cancellation
+  src/filter.rs        # BCJ, BCJ2, Delta and file-type detection
+  src/planner.rs       # extension sorting, solid grouping and block planning
 docs/VZ_FORMAT.md        # VZ v2 binary specification (reads v1)
 locales/                 # nine reviewed translation catalogs (Simplified Chinese is the source)
 docs/README.*.md         # README translations for the other nine languages
@@ -209,7 +214,7 @@ windows/shell/           # standalone Rust IExplorerCommand Shell extension
 scripts/                 # context-menu install/remove scripts
 ```
 
-Design principle: the UI depends only on the format-neutral `voidzip::archive` API; format details stay in their own modules. VZ options, planning, codecs, filters, and container validation are maintained as separate modules.
+Design principle: the UI depends only on the format-neutral `voidzip::archive` API; the VZ implementation lives in the `voidzip-vz` crate and is shared by the app, CLI, and examples, while other format details stay in their own modules.
 
 ## Known limitations
 
