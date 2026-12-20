@@ -6,7 +6,7 @@ resolver = "3"
 
 [package]
 name = "voidzip"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MPL-2.0"
 description = "A native archive manager built with Rust and Rune"
