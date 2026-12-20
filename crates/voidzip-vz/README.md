@@ -55,4 +55,4 @@ For automatic block-size selection, call `recommend_block_size(&inputs, &options
 
 ## License
 
-MIT
+Mozilla Public License Version 2.0 (MPL-2.0). See [LICENSE](LICENSE).
